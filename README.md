@@ -74,6 +74,26 @@ Set `BACKUP_ENABLED=true`, `BACKUP_INTERVAL_HOURS`, `BACKUP_RETENTION_COUNT`, an
 
 Each backend process serves up to 12 active preview and hit-page requests, including open PDF streams. Up to two requests can parse or extract PDF pages at a time, and only one can render a low-data cache miss. Busy requests return HTTP 503 with a one-second retry delay. The low-data viewer retries busy page images automatically. Reopen a native or single-page preview to retry it. Closing a preview releases the file stream when the server observes the disconnect. Page work already running on the server can finish within the same concurrency limit.
 
+## Screenshots
+
+The application screens below were captured with synthetic demo data.
+
+![Browse invoices, contracts, and other sample PDFs in the document list.](docs/screenshots/document-list.png)
+
+Browse invoices, contracts, and other sample PDFs in the document list.
+
+![Search the index and rank matches from text PDFs and OCR-processed scans.](docs/screenshots/full-text-search.png)
+
+Search the index and rank matches from text PDFs and OCR-processed scans.
+
+![Open the page where the search term occurs.](docs/screenshots/matching-page-preview.png)
+
+Open the page where the search term occurs.
+
+![Select a PDF or ZIP archive for import into the demo index.](docs/screenshots/document-upload.png)
+
+Select a PDF or ZIP archive for import into the demo index.
+
 ## Safe development with local customization
 
 Install the publication guards in each development checkout:
