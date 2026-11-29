@@ -1,4 +1,5 @@
 FROM docker.io/library/python@sha256:a4ccdf11e73bd3f74e07f95e63f1b003467bb16cb77e942ddf45476c2cb8467c
+LABEL org.opencontainers.image.source="https://github.com/KTV02/Pdf-SearchEngine"
 
 # Install system dependencies
 RUN apk add --no-cache poppler-utils tesseract-ocr tesseract-ocr-data-deu tesseract-ocr-data-eng tesseract-ocr-data-osd ghostscript qpdf glib libsm libxext libxrender curl iproute2 fontconfig font-dejavu libstdc++ libgcc
@@ -14,7 +15,7 @@ RUN python -m pip install --no-cache-dir --no-build-isolation --only-binary=lxml
 # Create folders
 RUN mkdir -p ocr/converted/uploads index_folder tmp
 
-COPY . /app
+COPY app.py browser_security.py convert_folder.py job_coordinator.py request_identity.py task_queue.py ./
 
 # Expose Flask port
 ENV PDFSEARCH_BIND_ADDRESS=0.0.0.0

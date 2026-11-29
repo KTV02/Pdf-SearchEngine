@@ -27,6 +27,8 @@ def main():
                     if re.fullmatch(r'app/backend/[^/]+\.py', p)} | {'requirements.security.lock'},
         'mail': {p.removeprefix('app/email_processor/') for p in names
                  if re.fullmatch(r'app/email_processor/[^/]+\.py', p)} | {'requirements.security.lock'},
+        'frontend': {p.removeprefix('app/frontend/') for p in names
+                     if re.fullmatch(r'app/frontend/[^/]+\.(?:js|css|html|sh)', p)},
         'test': {p.removeprefix('app/') for p in names
                  if re.fullmatch(r'app/(?:backend|email_processor|tests)/[^/]+\.py', p)} |
                 {'backend/requirements.txt', 'email_processor/requirements.txt',
@@ -42,14 +44,15 @@ def main():
         # None of these files contains real private data; do not copy the real worktree.
         sentinels = ['app/.env', 'app/backend/access_config.json', 'app/backend/roles.json',
                      'app/backend/local_private.py', 'app/email_processor/local_private.py',
-                     'app/tests/private_extra.py', 'app/cloud/synthetic-document.pdf',
+                     'app/frontend/settings.js', 'app/frontend/local_private.js',
+                     'app/frontend/synthetic-document.pdf', 'app/tests/private_extra.py', 'app/cloud/synthetic-document.pdf',
                      'app/data/synthetic-backup.zip', '.git/private-fingerprint.json']
         for path in sentinels:
             target = src / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text('SYNTHETIC_PRIVATE_SENTINEL')
         for label, rel in [('root', '.'), ('backend', 'app/backend'),
-                           ('mail', 'app/email_processor'), ('test', 'app')]:
+                           ('mail', 'app/email_processor'), ('frontend', 'app/frontend'), ('test', 'app')]:
             out = base / ('result-' + label)
             result = subprocess.run(['docker', '--host', hosts[0], 'buildx', 'build',
                 '--builder', 'default', '--progress=quiet', '--no-cache', '--file', '-',

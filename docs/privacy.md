@@ -51,7 +51,7 @@ The commit hook checks the entire staged snapshot; ignored local configuration d
 
 The `Publication privacy` Actions workflow repeats public checks upstream and tests real Docker context exports with synthetic private files. A repository owner should require that check in GitHub branch protection/rulesets before public collaboration; the workflow alone does not prevent a direct push. Do not bypass hooks or force-add private files. Changes to `.privacy-policy.json`, the scanner configuration, hooks, or workflow need deliberate review.
 
-Normal new Python, frontend, test, and documentation files fit the reviewed public path patterns. A new file type or source layout needs an explicit policy update and privacy review. No automatic scanner can recognize every personal fact in prose, an arbitrary encoded secret, or an intentionally weakened policy.
+Normal new Python, frontend, test, and documentation files fit the reviewed public path patterns. A new file type or source layout needs an explicit policy update and privacy review. The four existing synthetic screenshots are approved by exact path and blob ID. Replacing one requires a new review. No automatic scanner can recognize every personal fact in prose, an arbitrary encoded secret, or an intentionally weakened policy.
 
 ## Add source files to Docker builds explicitly
 
@@ -60,9 +60,10 @@ The repository root `.dockerignore` excludes everything. A root build context in
 ```sh
 docker build -f app/backend/Dockerfile app/backend
 docker build -f app/email_processor/Dockerfile app/email_processor
+docker build -f app/frontend/Dockerfile app/frontend
 ```
 
-Each supported context lists exact source inputs. When adding a backend Python module, add its filename to `app/backend/.dockerignore` and its `backend/` path to `app/.dockerignore`. Do the equivalent for a new mail-processing module; add new application test modules to `app/.dockerignore`. The staged check catches a missing or overly broad list. Do not replace the lists with `!*.py` or broad `COPY` exceptions for a private deployment.
+Each supported context lists exact source inputs. When adding a backend Python module, add its filename to `app/backend/.dockerignore` and its `backend/` path to `app/.dockerignore`. Do the equivalent for a new mail-processing module. Add frontend assets to the frontend Dockerfile and its `.dockerignore`, and add new test modules to `app/.dockerignore`. The staged check catches a missing or overly broad list. Do not replace the lists with `!*.py` or broad `COPY` exceptions for a private deployment.
 
 Build/distribute images from a clean source-only checkout. Build arguments, Docker image environment settings, and Compose files copied into images must not contain real credentials. An ignored local override can change build contexts, so review its resolved configuration privately. Root-context protection cannot secure an arbitrary unrelated directory selected in an override.
 
@@ -80,7 +81,7 @@ Review all references and staged files, new documentation/examples, metadata, im
 
 ## Integration tests
 
-Run `scripts/run_integration_tests.sh`. It starts a separate, isolated Compose project with throwaway volumes, no published ports, an internal network, and fresh random tokens. The installation stack has no test bypass; never add `PDFSEARCH_TEST_MODE` or `TEST_BYPASS_TOKEN` to installation settings.
+Run `scripts/run_integration_tests.sh`. It starts a separate, isolated Compose project with throwaway volumes, no published ports, an internal network, and fresh random tokens. The integration stack also checks the frontend and mail images with no external services. The installation stack has no test bypass; never add `PDFSEARCH_TEST_MODE` or `TEST_BYPASS_TOKEN` to installation settings.
 
 ## Where enforcement ends
 

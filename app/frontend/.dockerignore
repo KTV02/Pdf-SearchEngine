@@ -1,0 +1,14 @@
+# Explicit public source inputs only; update when adding a frontend asset.
+**
+!admin.js
+!app.js
+!cloud.js
+!config.js
+!email.js
+!index.html
+!inject-ports-and-start.sh
+!search.js
+!styles.css
+!tasks.js
+!upload.js
+!utils.js

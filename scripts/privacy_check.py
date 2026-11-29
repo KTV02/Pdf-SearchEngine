@@ -112,7 +112,8 @@ def path_problem(path, policy, mode='100644'):
     if any(x in n for x in ['.local.', '.private.', 'compose.resolved.',
                              'compose.rendered.', 'docker-inspect.']):
         return 'local configuration or diagnostic output'
-    if not any(glob_regex(x).fullmatch(path) for x in policy['public_paths']):
+    if (path not in policy.get('reviewed_binary_blobs', {})
+            and not any(glob_regex(x).fullmatch(path) for x in policy['public_paths'])):
         return 'path outside reviewed public source locations'
     return None
 
@@ -312,6 +313,8 @@ def check_build_inputs(entries, read):
             if re.fullmatch(r'app/backend/[^/]+\.py', p)} | {'requirements.security.lock'},
         'app/email_processor/.dockerignore': {p.removeprefix('app/email_processor/') for p in names
             if re.fullmatch(r'app/email_processor/[^/]+\.py', p)} | {'requirements.security.lock'},
+        'app/frontend/.dockerignore': {p.removeprefix('app/frontend/') for p in names
+            if re.fullmatch(r'app/frontend/[^/]+\.(?:js|css|html|sh)', p)},
         'app/.dockerignore': {p.removeprefix('app/') for p in names
             if re.fullmatch(r'app/(?:backend|email_processor|tests)/[^/]+\.py', p)} |
             {'backend/', 'email_processor/', 'tests/', 'backend/requirements.txt',
@@ -400,7 +403,7 @@ def local_build_overrides():
     """Untracked Dockerfile-specific ignore files would replace the reviewed allowlists."""
     tracked = set(git('ls-files', '-z').stdout.decode().split('\0'))
     found = 0
-    for folder in ['app', 'app/backend', 'app/email_processor', 'app/tests']:
+    for folder in ['app', 'app/backend', 'app/email_processor', 'app/frontend', 'app/tests']:
         base = ROOT / folder
         if not base.is_dir():
             continue
@@ -443,6 +446,11 @@ def inspect_snapshot(entries, policy, seen, profile, stage_bytes=None):
         if problem or content_problems(path.encode(), policy, profile=profile):
             reason = problem or 'potentially private source filename'
             raise Blocked(f'File #{index}: {reason}; private filename suppressed.')
+        reviewed_blob = policy.get('reviewed_binary_blobs', {}).get(path)
+        if reviewed_blob:
+            if obj != reviewed_blob:
+                raise Blocked(f'{path}: changed binary requires privacy review.')
+            continue
         if obj in seen:
             continue
         data = blob_bytes(obj)
@@ -509,12 +517,22 @@ def main(argv=None, stdin=None):
         for sha in commits:
             raw = git('show', '-s', '--format=%an%x00%ae%x00%cn%x00%ce%x00%B', sha).stdout
             fields = raw.decode().split('\0', 4)
-            if (len(fields) != 5 or not check_identity(fields[0], fields[1], policy)
-                    or not check_identity(fields[2], fields[3], policy)):
+            if len(fields) != 5:
+                raise Blocked('Commit identity could not be inspected.')
+            author, author_email, committer, committer_email, message = fields
+            reviewed_identity = (
+                sha in policy.get('reviewed_identity_commits', [])
+                and author_email.lower().endswith('@users.noreply.github.com')
+                and committer_email.lower().endswith('@users.noreply.github.com')
+            )
+            if not reviewed_identity and not (
+                check_identity(author, author_email, policy)
+                and check_identity(committer, committer_email, policy)
+            ):
                 raise Blocked('History contains an unreviewed author identity; identity values suppressed.')
-            if content_problems(fields[4].encode(), policy, profile=profile):
+            if content_problems(message.encode(), policy, profile=profile):
                 raise Blocked('History contains a potentially private commit message; values suppressed.')
-            messages.append(fields[4].encode())
+            messages.append(message.encode())
             inspect_snapshot(snapshot(commit=sha), policy, seen, profile)
         current = snapshot(commit='HEAD')
         read = lambda p: blob_bytes(dict((p, obj) for p, _, obj in current)[p])
