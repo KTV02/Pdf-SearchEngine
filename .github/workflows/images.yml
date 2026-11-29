@@ -36,6 +36,13 @@ jobs:
           persist-credentials: false
       - name: Build and test application images
         run: scripts/run_integration_tests.sh
+      - name: Check image architectures
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          for image in pdfsearch-ci-backend:local pdfsearch-ci-frontend:local pdfsearch-ci-mail-processor:local; do
+            test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
+          done
       - name: Check versioned Compose configuration
         env:
           PDFSEARCH_VERSION: v0.0.0
