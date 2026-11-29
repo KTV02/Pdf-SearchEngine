@@ -1,0 +1,78 @@
+name: Publish versioned application images
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  version:
+    if: github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a stable version on the default branch
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Use a stable release tag in vMAJOR.MINOR.PATCH format."
+            exit 1
+          fi
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+  privacy:
+    needs: version
+    uses: ./.github/workflows/privacy.yml
+  authorization:
+    needs: version
+    uses: ./.github/workflows/authorization.yml
+  images:
+    needs: [privacy, authorization]
+    uses: ./.github/workflows/images.yml
+    with:
+      export-images: true
+  publish:
+    needs: images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tested-images-*
+          path: release
+      - name: Publish the tested images to GHCR
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          printf '%s\n' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+
+          prefix="ghcr.io/${GITHUB_REPOSITORY,,}"
+          services=(backend frontend mail-processor)
+          for arch in amd64 arm64; do
+            docker image load --input "release/tested-images-$arch/tested-images.tar.gz"
+            for service in "${services[@]}"; do
+              source="pdfsearch-ci-$service:local"
+              test "$(docker image inspect --format '{{.Architecture}}' "$source")" = "$arch"
+              target="$prefix-$service:$VERSION-$arch"
+              docker image tag "$source" "$target"
+              docker image push "$target"
+            done
+          done
+          for service in "${services[@]}"; do
+            image="$prefix-$service"
+            docker buildx imagetools create --tag "$image:$VERSION" \
+              "$image:$VERSION-amd64" "$image:$VERSION-arm64"
+          done

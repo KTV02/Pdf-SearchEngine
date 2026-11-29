@@ -110,6 +110,14 @@ class PublicationTests(unittest.TestCase):
         result = self.check('--staged')
         self.assertEqual(result.returncode, 0, result.stderr.decode())
 
+    def test_replacing_a_reviewed_screenshot_requires_new_approval(self):
+        path = 'docs/screenshots/document-list.png'
+        self.write(path, 'replacement must be reviewed')
+        self.git('add', path)
+        result = self.check('--staged')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'changed binary requires privacy review', result.stderr)
+
     def test_symlink_cannot_smuggle_local_configuration(self):
         p = self.repo / 'app/backend/linked.py'
         p.symlink_to('/path/to/private/configuration')
