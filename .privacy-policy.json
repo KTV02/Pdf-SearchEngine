@@ -46,7 +46,10 @@
     ".githooks/pre-push",
     ".github/workflows/*.yml",
     ".github/workflows/*.yaml",
-    "docs/**/*.md"
+    "docs/**/*.md",
+    "app/compose.release.yml",
+    "app/frontend/.dockerignore",
+    "app/frontend/Dockerfile"
   ],
   "historical_content_exceptions": [
     {
@@ -59,5 +62,14 @@
   "reviewed_placeholder_commit": "ef3c7b8c911976de4873ca759f24357496e31fcc",
   "reviewed_public_values": [
     "KTV02"
-  ]
+  ],
+  "reviewed_identity_commits": [
+    "45aec3b9d1626aae982e47b3d4d8eaad99f55e08"
+  ],
+  "reviewed_binary_blobs": {
+    "docs/screenshots/document-list.png": "74b1320f9db5add7e92eb037670be0df82729925",
+    "docs/screenshots/document-upload.png": "79ebd0c5b86bde7f0b88b910c7f51ecae2678672",
+    "docs/screenshots/full-text-search.png": "ed5bce5629cbf7d3fc2cf2a68950b34ea26a874b",
+    "docs/screenshots/matching-page-preview.png": "615d374d78beb41c61a1c0c4f50bc0340da67374"
+  }
 }

@@ -104,6 +104,19 @@ python3 scripts/install_privacy_guards.py
 
 Keep installation-specific changes in ignored environment/Compose overrides and private data directories. Commits check staged source and pushes check reachable history, including credentials and private paths. New source modules need explicit Docker input-list updates. The repository root is deliberately excluded as a Docker build context; use the existing Compose service contexts. See [private configuration and publication workflow](docs/privacy.md) for setup, feature development, local private-value checks, and publication review. Pushing source does not deploy or restart your installation.
 
+## Run a released version
+
+Use Docker Compose v2.24.4 or newer and check out the same release tag as the image version. From the repository root:
+
+```sh
+cd app
+export PDFSEARCH_VERSION=v1.2.3  # Substitute a published release tag.
+docker compose -f docker-compose.yml -f compose.release.yml pull
+docker compose -f docker-compose.yml -f compose.release.yml up -d --no-build
+```
+
+The overlay selects matching backend, frontend and mail-processor images from GHCR for Linux amd64 or arm64. The ClamAV image is pinned by digest. Installation settings and data volumes come from the base Compose file. For an existing stack, keep its Compose project name with `-p` or `COMPOSE_PROJECT_NAME` and preserve its local overrides. Open the same loopback URL described above.
+
 ## Development and tests
 
 The Flask backend is in `app/backend`, the static frontend in `app/frontend`, and email processing in `app/email_processor`. The services build from Dockerfiles with pinned runtime images and dependency lock files. `app/docker-compose.yml` is the shared service definition; root `compose.yaml` includes it. `compose.override.yaml`, `.env` files, and `app/data/` are local-only. Change application code in Git, and place machine-specific settings in those local files.
@@ -117,6 +130,12 @@ scripts/run_integration_tests.sh
 The script starts the separate `pdfsearch-integration` Compose project from `app/compose.integration.yml`. It uses its own throwaway volumes and an internal network without published ports, generates fresh random tokens for the run, and removes its containers and volumes afterwards. It never mounts installation data. The installation stack in `app/docker-compose.yml` has no test bypass: the backend honors the integration-test bypass only when `PDFSEARCH_TEST_MODE=true` and a token of at least 32 characters are both set, which only the isolated stack does. For unit tests only, install the test dependencies and run `pytest -m "not integration" app/tests` with `app/backend` on `PYTHONPATH`.
 
 There is no active automatic deployment workflow. A Git push does not rebuild or restart services. Files bind-mounted into containers, including frontend assets, can take effect as soon as they change; develop and test features in a separate source-only checkout. For a planned update, review local settings, pull the desired version, and deliberately rebuild with `docker compose up -d --build`. See [migration guidance](docs/migration.md) when upgrading a previously customized installation.
+
+### Continuous integration and releases
+
+Pull requests run the offline authorization suite, publication privacy checks and a disposable Compose integration suite. The integration jobs build the three application images on Linux amd64 and arm64, then check frontend assets and the mail API alongside synthetic PDF upload, indexing, search and deletion. The integration stack uses test-mode storage and does not connect to ClamAV or a real mail account.
+
+To publish, push a new stable `vMAJOR.MINOR.PATCH` tag on a commit reachable from `main`. Use a reviewed Git identity for both author and committer when merging, plus a reviewed identity for an annotated tag. The release workflow reruns privacy, authorization and integration checks on that ref, then publishes the tested images to GHCR with matching version tags. The registry publish job has package-write access. On first publication, set each package’s visibility to public in GitHub Packages if anonymous pulls are intended. The workflow publishes images only. Run the Compose commands above on the destination host when you want to roll out a version.
 
 ## License
 

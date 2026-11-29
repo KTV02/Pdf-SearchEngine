@@ -10,6 +10,8 @@ on:
       - 'app/**'
       - '.github/workflows/authorization.yml'
 
+  workflow_call:
+
 permissions:
   contents: read
 

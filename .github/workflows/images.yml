@@ -1,0 +1,64 @@
+name: Application image verification
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+    inputs:
+      export-images:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  images:
+    name: Integration (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and test application images
+        run: scripts/run_integration_tests.sh
+      - name: Check image architectures
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          for image in pdfsearch-ci-backend:local pdfsearch-ci-frontend:local pdfsearch-ci-mail-processor:local; do
+            test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
+          done
+      - name: Check versioned Compose configuration
+        env:
+          PDFSEARCH_VERSION: v0.0.0
+        run: |
+          docker compose -f app/docker-compose.yml -f app/compose.release.yml config --format json |
+            python3 -c 'import json, sys; services = json.load(sys.stdin)["services"]; assert all("build" not in s for s in services.values()); assert not services["frontend"].get("volumes"); assert all(services[name]["image"] == f"ghcr.io/ktv02/pdf-searchengine-{name}:v0.0.0" for name in ("backend", "frontend", "mail-processor"))'
+      - name: Save the tested images
+        if: inputs.export-images
+        run: |
+          docker image save pdfsearch-ci-backend:local pdfsearch-ci-frontend:local pdfsearch-ci-mail-processor:local |
+            gzip -1 > tested-images.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.export-images
+        with:
+          name: tested-images-${{ matrix.arch }}
+          path: tested-images.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
