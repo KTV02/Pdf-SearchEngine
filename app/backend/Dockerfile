@@ -1,4 +1,4 @@
-FROM docker.io/library/python@sha256:a4ccdf11e73bd3f74e07f95e63f1b003467bb16cb77e942ddf45476c2cb8467c
+FROM docker.io/library/python:3.12.15-alpine3.24@sha256:b658b05ce9c4eb97ec6fc19424818a1f31993659c2b505a532f470e83807815d
 LABEL org.opencontainers.image.source="https://github.com/KTV02/Pdf-SearchEngine"
 
 # Install system dependencies
