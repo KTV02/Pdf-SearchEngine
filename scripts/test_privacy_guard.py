@@ -134,6 +134,31 @@ class PublicationTests(unittest.TestCase):
         self.assertNotIn(email.encode(), result.stderr)
         self.assertIn(b'noreply', result.stderr)
 
+    def web_merge_commit(self, author_name, author_email):
+        committed = self.git('-c', 'core.hooksPath=/dev/null', 'commit', '--allow-empty', '-qm', 'Add reviewed publication controls')
+        self.assertEqual(committed.returncode, 0, committed.stderr.decode())
+        head = self.git('rev-parse', 'HEAD').stdout.decode().strip()
+        tree = self.git('rev-parse', 'HEAD^{tree}').stdout.decode().strip()
+        env = dict(os.environ, GIT_AUTHOR_NAME=author_name, GIT_AUTHOR_EMAIL=author_email,
+                   GIT_COMMITTER_NAME='GitHub', GIT_COMMITTER_EMAIL='noreply@github.com')
+        merge = subprocess.run(['git', '-C', str(self.repo), 'commit-tree', tree, '-p', head, '-p', head],
+                               input=b'Merge pull request #1 from synthetic/branch\n', capture_output=True, env=env)
+        self.assertEqual(merge.returncode, 0, merge.stderr.decode())
+        self.git('update-ref', 'refs/heads/synthetic-web-merge', merge.stdout.decode().strip())
+
+    def test_github_web_merge_committer_is_allowed_for_reviewed_authors(self):
+        self.web_merge_commit('PDFSearch contributors', 'contributors@users.noreply.github.com')
+        result = self.check('--history')
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+
+    def test_github_web_merge_committer_does_not_approve_personal_authors(self):
+        email = 'private-owner' + '@' + 'mailhost' + '.com'
+        self.web_merge_commit('Private Owner', email)
+        result = self.check('--history')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'author identity', result.stderr)
+        self.assertNotIn(email.encode(), result.stderr)
+
     def test_imported_orphan_history_is_blocked(self):
         committed = self.git('-c', 'core.hooksPath=/dev/null', 'commit', '--allow-empty', '-qm', 'Add reviewed publication controls')
         self.assertEqual(committed.returncode, 0)

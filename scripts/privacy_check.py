@@ -119,8 +119,8 @@ def path_problem(path, policy, mode='100644'):
 
 
 def example_email(value):
-    if value.lower() in {'git@github.com', 'noreply@anthropic.com'}:
-        return True  # GitHub SSH transport and the public co-author trailer address.
+    if value.lower() in {'git@github.com', 'noreply@github.com', 'noreply@anthropic.com'}:
+        return True  # GitHub SSH transport, GitHub's web-merge committer and the public co-author trailer address.
     domain = value.rsplit('@', 1)[1].lower()
     return (domain in {'example.com', 'example.org', 'example.net', 'example.test',
                        'users.noreply.github.com', 'noreply.github.com'} or
@@ -282,6 +282,14 @@ def content_problems(data, policy, blob='', profile=None):
 
 def check_identity(name, email, policy):
     return name in policy['public_author_names'] and email.lower().endswith('@users.noreply.github.com')
+
+
+# GitHub commits web merges (pull request merge button, web edits) as this fixed, non-personal identity.
+GITHUB_WEB_COMMITTER = ('GitHub', 'noreply@github.com')
+
+
+def check_committer(name, email, policy):
+    return check_identity(name, email, policy) or (name, email.lower()) == GITHUB_WEB_COMMITTER
 
 
 def snapshot(staged=False, commit=None):
@@ -527,7 +535,7 @@ def main(argv=None, stdin=None):
             )
             if not reviewed_identity and not (
                 check_identity(author, author_email, policy)
-                and check_identity(committer, committer_email, policy)
+                and check_committer(committer, committer_email, policy)
             ):
                 raise Blocked('History contains an unreviewed author identity; identity values suppressed.')
             if content_problems(message.encode(), policy, profile=profile):
