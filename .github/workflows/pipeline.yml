@@ -131,3 +131,6 @@ jobs:
     uses: ./.github/workflows/deploy.yml
     with:
       tag: ${{ needs.publish.outputs.tag }}
+    # A called workflow only sees the production environment secrets when they are
+    # inherited. The repository itself has no secrets outside that environment.
+    secrets: inherit
