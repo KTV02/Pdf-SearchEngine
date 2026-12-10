@@ -1,0 +1,98 @@
+name: Deploy
+
+# Called by the pipeline after a push to main, or started by hand to deploy any
+# existing image tag (for example to go back to an older version).
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Image tag to deploy, e.g. sha-1a2b3c4 or v1.2.3
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  deploy:
+    name: deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Secrets live only in this environment, which accepts deployments from main only.
+    environment: production
+    # Never two deploys at the same time; a running deploy is never cancelled.
+    concurrency:
+      group: production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Check out the notification script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/notify-discord.sh
+          sparse-checkout-cone-mode: false
+      - name: Validate the image tag
+        run: |
+          if [[ ! $TAG =~ ^(sha-[0-9a-f]{7}|v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$ ]]; then
+            echo "Invalid image tag. Use sha-<7 hex> or vX.Y.Z." >&2
+            exit 1
+          fi
+      # Short-lived, tagged node. Tailscale trusts GitHub's OIDC token for this repo and
+      # environment, so no Tailscale secret is stored here. The tailnet policy lets this
+      # tag reach only the SSH port of the deploy server.
+      - name: Join the tailnet as a short-lived CI node
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ secrets.TS_OIDC_CLIENT_ID }}
+          audience: ${{ secrets.TS_OIDC_AUDIENCE }}
+          tags: tag:ci-pdfsearch
+          hostname: ci-pdfsearch-${{ github.run_id }}
+          version: 1.106.4
+          sha256sum: b2ed0c7b6109669d690ceef57e9112a0fc24f45c5cafacdc2ae999a91d1050f1
+          use-cache: 'false'
+          log-mode: quiet
+      - name: Set up the SSH key and pinned host key
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/deploy_key ~/.ssh/known_hosts
+      # The key can only run "deploy <tag>" on the server (forced command). The server
+      # checks, switches, runs the smoke tests and rolls back by itself.
+      - name: Deploy on the server
+        id: deploy
+        env:
+          TARGET: ${{ secrets.DEPLOY_SSH_TARGET }}
+        run: |
+          code=0
+          ssh -i ~/.ssh/deploy_key -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes -o LogLevel=ERROR -o ConnectTimeout=30 \
+            "$TARGET" "deploy $TAG" || code=$?
+          echo "exit-code=$code" >> "$GITHUB_OUTPUT"
+      - name: Notify Discord
+        if: always()
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          CODE: ${{ steps.deploy.outputs.exit-code }}
+        run: scripts/notify-discord.sh "$CODE" "$TAG"
+      - name: Fail unless the new version is live
+        env:
+          CODE: ${{ steps.deploy.outputs.exit-code }}
+        run: test "$CODE" = 0

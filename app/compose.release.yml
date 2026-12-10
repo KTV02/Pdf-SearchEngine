@@ -1,13 +1,13 @@
 # Layer after app/docker-compose.yml with Docker Compose v2.24.4+.
 services:
   backend:
-    image: ghcr.io/ktv02/pdf-searchengine-backend:${PDFSEARCH_VERSION:?Set PDFSEARCH_VERSION to a release version}
+    image: ghcr.io/ktv02/pdf-searchengine-backend:${IMAGE_TAG:?Set IMAGE_TAG, e.g. sha-1a2b3c4 or v1.2.3}
     build: !reset null
   frontend:
-    image: ghcr.io/ktv02/pdf-searchengine-frontend:${PDFSEARCH_VERSION:?Set PDFSEARCH_VERSION to a release version}
+    image: ghcr.io/ktv02/pdf-searchengine-frontend:${IMAGE_TAG:?Set IMAGE_TAG, e.g. sha-1a2b3c4 or v1.2.3}
     volumes: !reset []
   mail-processor:
-    image: ghcr.io/ktv02/pdf-searchengine-mail-processor:${PDFSEARCH_VERSION:?Set PDFSEARCH_VERSION to a release version}
+    image: ghcr.io/ktv02/pdf-searchengine-mail-processor:${IMAGE_TAG:?Set IMAGE_TAG, e.g. sha-1a2b3c4 or v1.2.3}
     build: !reset null
   clamav:
     image: docker.io/clamav/clamav-debian@sha256:85f35b3eee903dbd96c5ca250c5aa13d230d97987c0f876f7d46f001f9414239
