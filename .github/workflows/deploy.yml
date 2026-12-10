@@ -27,7 +27,8 @@ jobs:
     name: deploy
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    # Secrets live only in this environment, which accepts deployments from main only.
+    # The environment requires a manual approval in GitHub before this job starts.
+    # Its secrets are released only then, and only for deployments from main.
     environment: production
     # Never two deploys at the same time; a running deploy is never cancelled.
     concurrency:
