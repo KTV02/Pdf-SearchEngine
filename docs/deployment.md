@@ -47,7 +47,7 @@ All scripts run with `set -euo pipefail` and work by hand on the server, for exa
 
 The pipeline can choose **which** version runs, but not **how** it runs.
 
-- **Network.** The deploy job joins the tailnet as an ephemeral node tagged `tag:ci-pdfsearch`. Tailscale accepts GitHub's OIDC token only for this repository's `production` environment, so no Tailscale secret is stored in GitHub. The tailnet policy allows this tag to reach one TCP port of the deploy server, the CI SSH port (2222 here), and nothing else. The node is removed when the job ends.
+- **Network.** The deploy job joins the tailnet as an ephemeral node tagged `tag:ci-pdfsearch`. Tailscale accepts GitHub's OIDC token only for this repository's `production` environment, identified by immutable owner and repository IDs, so no Tailscale secret is stored in GitHub. The tailnet policy allows this tag to reach one TCP port of the deploy server, the CI SSH port (2222 here), and nothing else. The node is removed when the job ends.
 - **Server access.** CI uses OpenSSH on its own port. On that port, sshd accepts only the keys in a root-owned file, limited with `from=` to Tailscale's address ranges. It always runs `scripts/ssh-gate.sh` as a forced command, with no TTY, forwarding or SFTP. The gate accepts exactly `deploy <tag>` with a strict tag format. The CI key does not work on any other port, and the normal keys do not work on the CI port. The host key is pinned in the workflow, so the job cannot be redirected to another host.
 - **Why not Tailscale SSH.** With Tailscale SSH enabled, `tailscaled` answers port 22 on the tailnet and authorizes by tailnet identity. It has no forced command, and its SFTP subsystem bypasses the login shell. The CI tag therefore gets no Tailscale SSH rule and no access to port 22.
 - **What runs.** The Compose files and the deploy scripts come from the reviewed bundle on the server, never from CI. `deploy.sh` compares the bundle with the files at the release commit on GitHub. A release that changes them is not deployed (exit code 5) until the owner reviews and installs the new bundle by hand. An older release on a newer bundle is allowed so that rollbacks keep working. Images come only from `ghcr.io/ktv02/pdf-searchengine-*`.
@@ -74,7 +74,7 @@ Remaining trust: whoever can push to `main` can change the application code that
    ```
 
    Check that no other rule includes the tag. A rule with source `*` or `autogroup:tagged` would include it, while `autogroup:member` does not. Do not add the tag to the `ssh` section and grant it no exit-node or app-connector access.
-2. Create a trust credential (OIDC federated identity) with issuer GitHub. Set the subject to `repo:KTV02/Pdf-SearchEngine:environment:production`, the scope to auth keys (write) and the tag to `tag:ci-pdfsearch`. Store its client ID and audience as environment secrets `TS_OIDC_CLIENT_ID` and `TS_OIDC_AUDIENCE`.
+2. Create a trust credential (OIDC federated identity) with issuer GitHub. Set the subject to the form GitHub signs, which contains the immutable owner and repository IDs: `repo:KTV02@<owner-id>/Pdf-SearchEngine@<repo-id>:environment:production`. Tailscale shows the received subject on the credential page if it does not match. Because of the IDs, a renamed or re-created repository with the same name cannot reuse the credential. Set the scope to auth keys (write) and the tag to `tag:ci-pdfsearch`. Store its client ID and audience as environment secrets `TS_OIDC_CLIENT_ID` and `TS_OIDC_AUDIENCE`.
 
 ### Server
 
