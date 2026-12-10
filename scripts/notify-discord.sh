@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # Post the deploy result to Discord. Runs in CI after deploy.sh; works locally too.
 #
-# Usage: DISCORD_WEBHOOK_URL=... notify-discord.sh <deploy-exit-code> <tag>
+# Usage: DISCORD_WEBHOOK_URL=... notify-discord.sh <deploy-exit-code|approval> <tag>
 set -euo pipefail
 
 code=${1:-}
 tag=${2:-?}
+# The tag may come from a manual workflow input; only a valid tag reaches the channel.
+if [[ ! $tag =~ ^(sha-[0-9a-f]{7}|v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+  tag="(invalid tag)"
+fi
 
 case $code in
+  approval) text="⏳ PdfSearch $tag is waiting for approval in GitHub. Open the run and choose \"Review deployments\"." ;;
   0) text="✅ PdfSearch $tag is live. Health check and smoke tests passed." ;;
   3) text="↩️ PdfSearch $tag failed its checks. Rolled back automatically; the previous version is running and passed the checks." ;;
   4) text="🚨 **ROLLBACK FAILED** 🚨 PdfSearch $tag failed its checks and the previous version could not be restored. Manual action needed now." ;;
