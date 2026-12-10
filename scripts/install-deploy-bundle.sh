@@ -55,4 +55,7 @@ if [[ -d $deploy_dir/bundle ]]; then
   mv "$deploy_dir/bundle" "$deploy_dir/bundle.prev"
 fi
 mv "$new" "$deploy_dir/bundle"
-echo "Installed. The previous bundle is in bundle.prev."
+echo "Installed revision $revision."
+if [[ -d $deploy_dir/bundle.prev ]]; then
+  echo "The previous bundle is in bundle.prev."
+fi

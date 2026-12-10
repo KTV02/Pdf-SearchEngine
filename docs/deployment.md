@@ -47,8 +47,9 @@ All scripts run with `set -euo pipefail` and work by hand on the server, for exa
 
 The pipeline can choose **which** version runs, but not **how** it runs.
 
-- **Network.** The deploy job joins the tailnet as an ephemeral node tagged `tag:ci-pdfsearch`. Tailscale accepts GitHub's OIDC token only for this repository's `production` environment, so no Tailscale secret is stored in GitHub. The tailnet policy allows this tag to reach TCP port 22 of the deploy server and nothing else. The node is removed when the job ends.
-- **Server access.** The SSH key is pinned in `authorized_keys` with `restrict`, a `from=` limited to Tailscale's address ranges and a forced command, `scripts/ssh-gate.sh`. The gate accepts exactly `deploy <tag>` with a strict tag format. There is no shell, file transfer or forwarding. The host key is pinned in the workflow, so the job cannot be redirected to another host.
+- **Network.** The deploy job joins the tailnet as an ephemeral node tagged `tag:ci-pdfsearch`. Tailscale accepts GitHub's OIDC token only for this repository's `production` environment, so no Tailscale secret is stored in GitHub. The tailnet policy allows this tag to reach one TCP port of the deploy server, the CI SSH port (2222 here), and nothing else. The node is removed when the job ends.
+- **Server access.** CI uses OpenSSH on its own port. On that port, sshd accepts only the keys in a root-owned file, limited with `from=` to Tailscale's address ranges. It always runs `scripts/ssh-gate.sh` as a forced command, with no TTY, forwarding or SFTP. The gate accepts exactly `deploy <tag>` with a strict tag format. The CI key does not work on any other port, and the normal keys do not work on the CI port. The host key is pinned in the workflow, so the job cannot be redirected to another host.
+- **Why not Tailscale SSH.** With Tailscale SSH enabled, `tailscaled` answers port 22 on the tailnet and authorizes by tailnet identity. It has no forced command, and its SFTP subsystem bypasses the login shell. The CI tag therefore gets no Tailscale SSH rule and no access to port 22.
 - **What runs.** The Compose files and the deploy scripts come from the reviewed bundle on the server, never from CI. `deploy.sh` compares the bundle with the files at the release commit on GitHub. A release that changes them is not deployed (exit code 5) until the owner reviews and installs the new bundle by hand. An older release on a newer bundle is allowed so that rollbacks keep working. Images come only from `ghcr.io/ktv02/pdf-searchengine-*`.
 - **Secrets.** Secrets are stored only in the `production` environment, which accepts deployments from `main` only. Pull requests from forks get no secrets and no package-write token.
 - **Public logs.** Workflow logs of a public repository are public. The scripts print only short, generic status lines. Logins, index names, paths and Compose output go to `state/deploy.log` on the server, which has mode 700. Tailscale runs with `log-mode: quiet`, and GitHub masks the stored secret values.
@@ -65,14 +66,14 @@ Remaining trust: whoever can push to `main` can change the application code that
    ```json
    "tagOwners": { "tag:ci-pdfsearch": ["autogroup:admin"] },
    "grants": [
-     { "src": ["tag:ci-pdfsearch"], "dst": ["<deploy-server>"], "ip": ["tcp:22"] }
+     { "src": ["tag:ci-pdfsearch"], "dst": ["<deploy-server>"], "ip": ["tcp:2222"] }
    ],
    "tests": [
-     { "src": "tag:ci-pdfsearch", "accept": ["<deploy-server>:22"], "deny": ["<deploy-server>:80", "<deploy-server>:443"] }
+     { "src": "tag:ci-pdfsearch", "accept": ["<deploy-server>:2222"], "deny": ["<deploy-server>:22", "<deploy-server>:80", "<deploy-server>:443"] }
    ]
    ```
 
-   Check that no other rule includes the tag. A rule with source `*` or `autogroup:tagged` would include it, while `autogroup:member` does not. Grant no SSH, exit-node or app-connector access to the tag.
+   Check that no other rule includes the tag. A rule with source `*` or `autogroup:tagged` would include it, while `autogroup:member` does not. Do not add the tag to the `ssh` section and grant it no exit-node or app-connector access.
 2. Create a trust credential (OIDC federated identity) with issuer GitHub. Set the subject to `repo:KTV02/Pdf-SearchEngine:environment:production`, the scope to auth keys (write) and the tag to `tag:ci-pdfsearch`. Store its client ID and audience as environment secrets `TS_OIDC_CLIENT_ID` and `TS_OIDC_AUDIENCE`.
 
 ### Server
@@ -84,10 +85,26 @@ curl -fsSO https://raw.githubusercontent.com/KTV02/Pdf-SearchEngine/<commit>/scr
 bash install-deploy-bundle.sh <commit> ~/pdfsearch-deploy
 ```
 
-Create a dedicated key pair and add the public key to the deploy user's `~/.ssh/authorized_keys`:
+Create a dedicated key pair. Put the public key into a root-owned file, for example `/etc/ssh/pdfsearch-ci/authorized_keys`:
 
 ```text
-restrict,from="<tailnet IPv4 range>,<tailnet IPv6 range>",command="<deploy-dir>/bundle/scripts/ssh-gate.sh" ssh-ed25519 AAAA... pdfsearch-ci
+from="<tailnet IPv4 range>,<tailnet IPv6 range>",restrict ssh-ed25519 AAAA... pdfsearch-ci
+```
+
+Then add an sshd drop-in, for example `/etc/ssh/sshd_config.d/10-pdfsearch-ci.conf`, and check it with `sudo sshd -t` before reloading:
+
+```text
+Port 22
+Port 2222
+Match LocalPort 2222
+    AuthorizedKeysFile /etc/ssh/pdfsearch-ci/authorized_keys
+    AuthenticationMethods publickey
+    AllowUsers <deploy-user>
+    ForceCommand <deploy-dir>/bundle/scripts/ssh-gate.sh
+    PermitTTY no
+    DisableForwarding yes
+    PermitTunnel no
+    PermitUserRC no
 ```
 
 ### GitHub
@@ -98,8 +115,8 @@ Create the environment `production` and restrict its deployment branches to `mai
 | --- | --- |
 | `TS_OIDC_CLIENT_ID`, `TS_OIDC_AUDIENCE` | From the Tailscale trust credential |
 | `DEPLOY_SSH_KEY` | Private key of the dedicated deploy key pair |
-| `DEPLOY_SSH_KNOWN_HOSTS` | The server's host key line, for example from `ssh-keyscan` over the tailnet |
-| `DEPLOY_SSH_TARGET` | `user@<tailnet address>` |
+| `DEPLOY_SSH_KNOWN_HOSTS` | The server's host key line for the CI port, for example from `ssh-keyscan -p 2222 <tailnet address>`, checked against the server's own key |
+| `DEPLOY_SSH_TARGET` | `ssh://<deploy-user>@<tailnet address>:2222` |
 | `DISCORD_WEBHOOK_URL` | Discord channel webhook (optional) |
 
 After the first push to `main`, set the three `pdf-searchengine-*` packages to public in GitHub Packages so the server can pull without credentials.

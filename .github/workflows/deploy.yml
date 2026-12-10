@@ -53,7 +53,7 @@ jobs:
           fi
       # Short-lived, tagged node. Tailscale trusts GitHub's OIDC token for this repo and
       # environment, so no Tailscale secret is stored here. The tailnet policy lets this
-      # tag reach only the SSH port of the deploy server.
+      # tag reach only the CI SSH port of the deploy server.
       - name: Join the tailnet as a short-lived CI node
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
         with:
@@ -74,7 +74,7 @@ jobs:
           printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/deploy_key ~/.ssh/known_hosts
-      # The key can only run "deploy <tag>" on the server (forced command). The server
+      # On the CI port the key can only run "deploy <tag>" (forced command). The server
       # checks, switches, runs the smoke tests and rolls back by itself.
       - name: Deploy on the server
         id: deploy
