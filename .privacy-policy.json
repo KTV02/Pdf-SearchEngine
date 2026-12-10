@@ -61,7 +61,9 @@
   ],
   "reviewed_placeholder_commit": "ef3c7b8c911976de4873ca759f24357496e31fcc",
   "reviewed_public_values": [
-    "KTV02"
+    "KTV02",
+    "PDFSEARCH_TRUSTED_PROXY_IP",
+    "PDFSEARCH_BIND_ADDRESS"
   ],
   "reviewed_identity_commits": [
     "45aec3b9d1626aae982e47b3d4d8eaad99f55e08"

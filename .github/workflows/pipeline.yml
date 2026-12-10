@@ -1,0 +1,133 @@
+name: Pipeline
+
+# Pull request: test and build only.
+# Push to main:  test, build, publish the tested images, deploy to production.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint the deploy scripts
+        run: shellcheck --external-sources --severity=warning scripts/*.sh
+      - name: Build the test image
+        run: docker build --tag pdfsearch-tests --file app/tests/Dockerfile.test app
+      - name: Run the offline tests without network
+        run: |
+          docker run --rm --network none \
+            --mount "type=bind,src=$PWD/app/frontend/index.html,dst=/app/frontend/index.html,readonly" \
+            pdfsearch-tests pytest -q -m 'not integration' /app/tests
+
+  build:
+    name: build (${{ matrix.arch }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the images and run the integration tests
+        run: scripts/run_integration_tests.sh
+      - name: Check the image architecture
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          for service in backend frontend mail-processor; do
+            test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "pdfsearch-ci-$service:local")" = "linux/$ARCH"
+          done
+      - name: Check that the release Compose file uses only registry images
+        env:
+          IMAGE_TAG: sha-0000000
+        run: |
+          docker compose -f app/docker-compose.yml -f app/compose.release.yml config --format json |
+            jq -e '.services as $s
+              | all($s[]; has("build") | not)
+              and ($s.frontend.volumes // [] | length == 0)
+              and all("backend", "frontend", "mail-processor"; $s[.].image == "ghcr.io/ktv02/pdf-searchengine-\(.):sha-0000000")'
+      - name: Push the tested images to GHCR
+        if: github.event_name == 'push'
+        env:
+          ARCH: ${{ matrix.arch }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s\n' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          for service in backend frontend mail-processor; do
+            target="ghcr.io/${GITHUB_REPOSITORY,,}-$service:sha-${GITHUB_SHA::7}-$ARCH"
+            if docker buildx imagetools inspect "$target" >/dev/null 2>&1; then
+              echo "$target already exists; tags are never overwritten."
+              continue
+            fi
+            docker image tag "pdfsearch-ci-$service:local" "$target"
+            docker image push --quiet "$target"
+          done
+
+  publish:
+    name: publish
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Name the image tag after the commit
+        id: tag
+        run: echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - name: Combine amd64 and arm64 into one multi-arch tag
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s\n' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          for service in backend frontend mail-processor; do
+            image="ghcr.io/${GITHUB_REPOSITORY,,}-$service"
+            if docker buildx imagetools inspect "$image:$TAG" >/dev/null 2>&1; then
+              echo "$image:$TAG already exists; tags are never overwritten."
+              continue
+            fi
+            docker buildx imagetools create --tag "$image:$TAG" "$image:$TAG-amd64" "$image:$TAG-arm64"
+          done
+
+  deploy:
+    name: deploy
+    needs: publish
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      tag: ${{ needs.publish.outputs.tag }}

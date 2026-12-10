@@ -110,7 +110,7 @@ Use Docker Compose v2.24.4 or newer and check out the same release tag as the im
 
 ```sh
 cd app
-export PDFSEARCH_VERSION=v1.2.3  # Substitute a published release tag.
+export IMAGE_TAG=v1.2.3  # A published release tag, or sha-<commit> for any build of main.
 docker compose -f docker-compose.yml -f compose.release.yml pull
 docker compose -f docker-compose.yml -f compose.release.yml up -d --no-build
 ```
@@ -129,13 +129,20 @@ scripts/run_integration_tests.sh
 
 The script starts the separate `pdfsearch-integration` Compose project from `app/compose.integration.yml`. It uses its own throwaway volumes and an internal network without published ports, generates fresh random tokens for the run, and removes its containers and volumes afterwards. It never mounts installation data. The installation stack in `app/docker-compose.yml` has no test bypass: the backend honors the integration-test bypass only when `PDFSEARCH_TEST_MODE=true` and a token of at least 32 characters are both set, which only the isolated stack does. For unit tests only, install the test dependencies and run `pytest -m "not integration" app/tests` with `app/backend` on `PYTHONPATH`.
 
-There is no active automatic deployment workflow. A Git push does not rebuild or restart services. Files bind-mounted into containers, including frontend assets, can take effect as soon as they change; develop and test features in a separate source-only checkout. For a planned update, review local settings, pull the desired version, and deliberately rebuild with `docker compose up -d --build`. See [migration guidance](docs/migration.md) when upgrading a previously customized installation.
+A Git push does not change your own installation. Only the maintainer's server is updated automatically (see [Deployment](#deployment)). Files bind-mounted into containers, including frontend assets, can take effect as soon as they change; develop and test features in a separate source-only checkout. For a planned update, review local settings and run a released version as shown above, or rebuild deliberately with `docker compose up -d --build`. See [migration guidance](docs/migration.md) when upgrading a previously customized installation.
 
-### Continuous integration and releases
+## Deployment
 
-Pull requests run the offline authorization suite, publication privacy checks and a disposable Compose integration suite. The integration jobs build the three application images on Linux amd64 and arm64, then check frontend assets and the mail API alongside synthetic PDF upload, indexing, search and deletion. The integration stack uses test-mode storage and does not connect to ClamAV or a real mail account.
+```mermaid
+flowchart LR
+  PR[Pull request] --> Test[test] --> Merge[Merge to main]
+  Merge --> Build[build + integration tests] --> Push[push sha-tag to GHCR]
+  Push --> Deploy[deploy via SSH] --> Check{health + smoke tests}
+  Check -- ok --> Notify[Discord: live]
+  Check -- failed --> Rollback[roll back to previous tag] --> Notify2[Discord: rolled back / rollback failed]
+```
 
-To publish, push a new stable `vMAJOR.MINOR.PATCH` tag on a commit reachable from `main`. Use a reviewed Git identity for both author and committer when merging, plus a reviewed identity for an annotated tag. The release workflow reruns privacy, authorization and integration checks on that ref, then publishes the tested images to GHCR with matching version tags. The registry publish job has package-write access. On first publication, set each package’s visibility to public in GitHub Packages if anonymous pulls are intended. The workflow publishes images only. Run the Compose commands above on the destination host when you want to roll out a version.
+Every pull request runs the `test` job (script lint and offline tests) and the `build` job, which builds the images for amd64 and arm64 and runs the integration suite against them; nothing is deployed. After a merge to `main`, exactly these tested images are pushed to GHCR under an immutable tag named after the commit, `sha-<commit>`. The `deploy` job then joins the tailnet as a short-lived node and calls the server over SSH, where a forced command allows only `deploy <tag>`. On the server, `scripts/deploy.sh` validates the configuration, remembers the running tag, starts the new images with `docker compose up --wait` and runs `scripts/smoke-test.sh`. The smoke tests include an access test: every account must see exactly its own indexes and get HTTP 403 for all others. If anything fails, `scripts/rollback.sh` starts the remembered tag again and checks it the same way, and Discord is told whether the new version is live, rolled back, or whether the rollback failed too. The `Deploy` workflow can be started by hand to deploy any existing tag, and a version tag `vX.Y.Z` adds a release name to already tested images without rebuilding them. Setup, the security model and how to keep data changes rollback-safe are described in [docs/deployment.md](docs/deployment.md).
 
 ## License
 
