@@ -23,8 +23,34 @@ defaults:
     shell: bash
 
 jobs:
+  request-approval:
+    name: request approval
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # This environment holds only the Discord webhook (main only, no approval), so the
+    # waiting deploy can be announced before the production secrets are released.
+    environment: notifications
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Check out the notification script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/notify-discord.sh
+          sparse-checkout-cone-mode: false
+      - name: Announce in Discord that the deploy waits for approval
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: scripts/notify-discord.sh approval "$TAG"
+
   deploy:
     name: deploy
+    needs: request-approval
+    # Deploy even if the announcement could not be sent.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # The environment requires a manual approval in GitHub before this job starts.
