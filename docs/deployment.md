@@ -7,14 +7,14 @@ This page describes the automated deployment of the maintainer's installation an
 | Event | Jobs |
 | --- | --- |
 | Pull request | `test`, `build` |
-| Push to `main` | `test`, `build`, `publish`, `deploy` |
-| Manual `Deploy` workflow | `deploy` for any existing image tag |
+| Push to `main` | `test`, `build`, `publish`, then `deploy` after approval |
+| Manual `Deploy` workflow | `deploy` for any existing image tag, after approval |
 | Tag `vX.Y.Z` on `main` | `release` adds the version tag to the tested `sha-` images |
 
 - `test` lints the deploy scripts and runs the offline test suite without network access.
 - `build` builds the three images on native amd64 and arm64 runners and runs the integration suite against them. On `main` it pushes exactly these tested images as `sha-<commit>-<arch>`.
 - `publish` combines both architectures into one multi-arch tag `sha-<commit>`. Tags are never overwritten.
-- `deploy` runs in the `production` environment. A `production` concurrency group lets only one deploy run at a time and never cancels a running one.
+- `deploy` runs in the `production` environment, which requires a manual approval in GitHub before the job starts. Until then the job has no secrets and cannot reach the tailnet. GitHub notifies the reviewer; approve under the workflow run's "Review deployments". A `production` concurrency group lets only one deploy run at a time and never cancels a running one.
 
 ## What happens on the server
 
@@ -51,7 +51,7 @@ The pipeline can choose **which** version runs, but not **how** it runs.
 - **Server access.** CI uses OpenSSH on its own port. On that port, sshd accepts only the keys in a root-owned file, limited with `from=` to Tailscale's address ranges. It always runs `scripts/ssh-gate.sh` as a forced command, with no TTY, forwarding or SFTP. The gate accepts exactly `deploy <tag>` with a strict tag format. The CI key does not work on any other port, and the normal keys do not work on the CI port. The host key is pinned in the workflow, so the job cannot be redirected to another host.
 - **Why not Tailscale SSH.** With Tailscale SSH enabled, `tailscaled` answers port 22 on the tailnet and authorizes by tailnet identity. It has no forced command, and its SFTP subsystem bypasses the login shell. The CI tag therefore gets no Tailscale SSH rule and no access to port 22.
 - **What runs.** The Compose files and the deploy scripts come from the reviewed bundle on the server, never from CI. `deploy.sh` compares the bundle with the files at the release commit on GitHub. A release that changes them is not deployed (exit code 5) until the owner reviews and installs the new bundle by hand. An older release on a newer bundle is allowed so that rollbacks keep working. Images come only from `ghcr.io/ktv02/pdf-searchengine-*`.
-- **Secrets.** Secrets are stored only in the `production` environment, which accepts deployments from `main` only. Pull requests from forks get no secrets and no package-write token.
+- **Approval and secrets.** Secrets are stored only in the `production` environment. It accepts deployments from `main` only, requires approval by the maintainer and allows no administrator bypass. The approval also covers manually started deploys. Pull requests from forks get no secrets and no package-write token.
 - **Public logs.** Workflow logs of a public repository are public. The scripts print only short, generic status lines. Logins, index names, paths and Compose output go to `state/deploy.log` on the server, which has mode 700. Tailscale runs with `log-mode: quiet`, and GitHub masks the stored secret values.
 - **Images.** Images are built on GitHub-hosted runners from a clean checkout of this public repository. Docker build contexts list their inputs explicitly. Images contain no installation data or credentials.
 
@@ -109,7 +109,7 @@ Match LocalPort 2222
 
 ### GitHub
 
-Create the environment `production` and restrict its deployment branches to `main`. Add these secrets:
+Create the environment `production` and restrict its deployment branches to `main`. Under required reviewers, add yourself. Allow self-review when you are the only maintainer, and turn off administrator bypass. Add these secrets:
 
 | Secret | Content |
 | --- | --- |
