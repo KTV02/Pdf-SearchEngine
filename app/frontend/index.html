@@ -19,6 +19,7 @@
     <script src="upload.js"></script>
     <script src="search.js"></script>
     <script src="admin.js"></script>
+    <script src="workers.js"></script>
     <script src="cloud.js"></script>
     <script defer src="app.js"></script>
 </head>
@@ -771,6 +772,58 @@
                     </div>
                 </div>
             </div>
+
+            <details v-if="currentUser.is_admin" class="remote-workers" @toggle="onRemoteWorkersToggle">
+                <summary>Remote workers <span class="remote-workers-hint">rebuild an index on another computer</span></summary>
+                <p class="admin-status">
+                    A remote worker is another computer, for example a fast desktop, that rebuilds an index for this server.
+                    It connects to this server's API (via Tailscale, your LAN, a VPN or a reverse proxy), reports itself while
+                    it runs, and only receives the PDFs of the index it rebuilds. The current index stays searchable until the
+                    new one is ready.
+                </p>
+                <div v-if="remoteWorkersLoading" class="admin-status">Loading workers...</div>
+
+                <div v-if="remoteWorkerToken" class="remote-worker-token">
+                    <strong>Token for {{ remoteWorkerToken.name }}</strong> (shown only now):
+                    <code>{{ remoteWorkerToken.token }}</code>
+                    <p class="admin-status">Run this on the worker computer. Use the same image version as this server, and a server URL the worker can reach.</p>
+                    <pre>{{ remoteWorkerCommand }}</pre>
+                    <button @click="remoteWorkerToken = null">Done</button>
+                </div>
+
+                <div class="admin-action-group">
+                    <input v-model="remoteWorkerNewName" placeholder="Worker name, e.g. Desktop" :disabled="remoteWorkersBusy">
+                    <button @click="addRemoteWorker" :disabled="remoteWorkersBusy">Add Worker</button>
+                </div>
+
+                <div v-if="!remoteWorkersLoading && remoteWorkers.length === 0" class="admin-status">No workers yet.</div>
+                <div v-for="worker in remoteWorkers" :key="'worker-' + worker.id" class="remote-worker-card">
+                    <span class="remote-worker-dot" :class="{ online: worker.online }" :title="worker.online ? 'online' : 'offline'"></span>
+                    <strong>{{ worker.name }}</strong>
+                    <span class="remote-worker-meta">{{ worker.online ? 'online' : 'offline' }}, {{ remoteWorkerLastSeen(worker) }}</span>
+                    <span class="remote-worker-meta">{{ describeRemoteWorker(worker) }}</span>
+                    <span v-if="worker.info && worker.info.message" class="remote-worker-meta">{{ worker.info.message }}</span>
+                    <button @click="removeRemoteWorker(worker)" :disabled="remoteWorkersBusy">Remove</button>
+                </div>
+
+                <div class="admin-action-group">
+                    <select v-model="remoteRebuildIndex" :disabled="remoteWorkersBusy">
+                        <option v-for="index in remoteRebuildIndices" :key="'remote-index-' + index" :value="index">{{ index }}</option>
+                    </select>
+                    <select v-model="remoteRebuildWorker" :disabled="remoteWorkersBusy">
+                        <option value="">Any worker</option>
+                        <option v-for="worker in remoteWorkers" :key="'remote-target-' + worker.id" :value="worker.id">{{ worker.name }}</option>
+                    </select>
+                    <button @click="startRemoteRebuild" :disabled="remoteWorkersBusy || !remoteWorkers.length">Rebuild on worker</button>
+                </div>
+
+                <div v-for="job in remoteWorkerJobs.slice(0, 8)" :key="'remote-job-' + job.id" class="remote-worker-job">
+                    <strong>{{ job.index_name }}</strong>
+                    <span class="remote-worker-meta">{{ describeRemoteJob(job) }} · {{ remoteWorkerName(job.claimed_by || job.worker_id) }}</span>
+                    <span v-if="job.error" class="remote-worker-meta">{{ job.error }}</span>
+                    <button v-if="remoteJobActive(job)" @click="cancelRemoteJob(job)">Cancel</button>
+                </div>
+            </details>
         </div>
 
 

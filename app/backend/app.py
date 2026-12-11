@@ -11,6 +11,34 @@ from whoosh.collectors import TimeLimit, TimeLimitCollector
 from whoosh.qparser.plugins import MultifieldPlugin, PhrasePlugin
 from whoosh.analysis import StemmingAnalyzer
 from PyPDF2 import PdfReader, PdfWriter
+from remote_workers import (
+    ARCHIVE_INDEX_DIR as REMOTE_WORKER_ARCHIVE_INDEX_DIR,
+    STAGING_DIRNAME as REMOTE_WORKER_STAGING_DIRNAME,
+    WORKER_JOB_STATES,
+    WORKER_HEARTBEAT_SECONDS,
+    WORKER_ONLINE_SECONDS,
+    WORKER_PROTOCOL_VERSION,
+    RemoteWorkerStore,
+    extract_index_archive,
+    install_index_files,
+    manifest_entry_key,
+    read_index_segments,
+)
+from indexing import (
+    INDEX_FORMAT_VERSION,
+    PDF_MISSING_PAGES_MESSAGE,
+    build_index_document,
+    calculate_file_hash,
+    calculate_text_hash,
+    create_index_schema,
+    extract_years_from_text,
+    extract_years_from_title,
+    format_pdf_read_error,
+    is_missing_pdf_pages_error,
+    pdf_missing_readable_page_tree,
+    restrict_index_unpickling,
+    searchable_title_text,
+)
 from pdf2image import convert_from_path
 import os
 import tempfile
@@ -69,6 +97,9 @@ from email.mime.multipart import MIMEMultipart
 
 # setup------------------------------------------------------------------------------
 # Flask App Initialization
+# Index files can come from remote workers.
+restrict_index_unpickling()
+
 app = Flask(__name__, static_folder="frontend")
 from browser_security import install_browser_security
 install_browser_security(app)
@@ -3353,12 +3384,6 @@ def update_metadata_file_stat(metadata, stat_payload):
     return changed
 
 
-def calculate_file_hash(file_path, chunk_size=1024 * 1024):
-    hash_sha256 = hashlib.sha256()
-    with open(file_path, "rb") as f:
-        for chunk in iter(lambda: f.read(chunk_size), b""):
-            hash_sha256.update(chunk)
-    return hash_sha256.hexdigest()
 
 
 def make_cloud_document_id(index_name, relative_path):
@@ -3735,6 +3760,7 @@ def discover_indices():
                     for item in os.listdir(root_folder)
                     if (
                         item not in reserved_index_folder_names
+                        and not item.startswith(".")
                         and os.path.isdir(os.path.join(root_folder, item))
                     )
                 )
@@ -3976,6 +4002,10 @@ def extract_zip_safely(zip_ref, destination):
 
 @app.before_request
 def authorize_request():
+    if request.path.startswith("/worker/"):
+        # Remote index workers authenticate with their own bearer token in each
+        # route (`current_remote_worker`), never with a browser identity.
+        return None
     if (request.endpoint == "health" and request.method in {"GET", "HEAD"}) or (
         request.method == "OPTIONS" and request.url_rule and request.url_rule.provide_automatic_options
     ):
@@ -4677,7 +4707,8 @@ def validate_backup_target(target_folder, sources):
 def backup_ignore_patterns(_directory, names):
     ignored = []
     for name in names:
-        if name.endswith("WRITELOCK") or name == "MAIN_WRITELOCK" or name.endswith(".tmp"):
+        if (name.endswith("WRITELOCK") or name == "MAIN_WRITELOCK" or name.endswith(".tmp")
+                or name == REMOTE_WORKER_STAGING_DIRNAME):
             ignored.append(name)
     return ignored
 
@@ -5569,75 +5600,9 @@ def download():
         return jsonify({"error": f"Unhandled error: {e}"}), 500
 
 
-def extract_years_from_text(text):
-    """
-    Extracts years from various date formats in the given text.
-    Handles numeric formats, German full and abbreviated month names.
-    """
-    # Numeric date formats: DD.MM.YYYY, DD-MM-YYYY, DD/MM/YYYY
-    numeric_date_pattern = r'\b\d{1,2}[./-]\d{1,2}[./-](\d{4})\b'
-
-    # German full month names: e.g., 1. Januar 2024
-    german_full_month_pattern = r'\b\d{1,2}\.\s+(Januar|Februar|März|April|Mai|Juni|Juli|August|September|Oktober|November|Dezember)\s+(\d{4})\b'
-
-    # German abbreviated month names: e.g., 1. Jan 2024
-    german_abbreviated_month_pattern = r'\b\d{1,2}\.\s+(Jan|Feb|Mär|Apr|Mai|Jun|Jul|Aug|Sep|Okt|Nov|Dez)\s+(\d{4})\b'
-
-    # Extract years from numeric date formats
-    numeric_years = re.findall(numeric_date_pattern, text)
-
-    # Extract years from German full month formats
-    german_full_month_years = [match[1] for match in re.findall(german_full_month_pattern, text)]
-
-    # Extract years from German abbreviated month formats
-    german_abbreviated_month_years = [match[1] for match in re.findall(german_abbreviated_month_pattern, text)]
-
-    # Combine and deduplicate all extracted years
-    all_years = set(numeric_years + german_full_month_years + german_abbreviated_month_years)
-
-    # Convert all years to integers and sort
-    return sorted(int(year) for year in all_years)
 
 
 
-def extract_years_from_title(file_title):
-    """
-    Extracts valid years from the file title, including four-digit years and
-    two-digit years preceded by a period (e.g., .12 maps to 2012 if within range).
-    Only includes years within the last 24 years, starting from the current year.
-    Deduplicates the extracted years.
-    """
-    # Calculate the range of valid years
-    current_year = datetime.now().year
-    earliest_year = current_year - 24
-
-    # Regex to match 4-digit years
-    year_pattern_4digit = r'(?<!\d)(?:19|20)\d{2}(?!\d)'
-
-    # Regex to match two-digit years preceded by a "."
-    year_pattern_2digit = r'\.\d{2}\b'
-
-    # Find all four-digit years
-    four_digit_years = re.findall(year_pattern_4digit, file_title)
-
-    # Find all two-digit years preceded by a "."
-    two_digit_years = re.findall(year_pattern_2digit, file_title)
-    two_digit_years = [int(year[1:]) for year in two_digit_years]  # Remove leading "."
-
-    # Convert two-digit years to four-digit years
-    converted_two_digit_years = [
-        year + 2000 for year in two_digit_years if earliest_year <= year + 2000 <= current_year
-    ]
-
-    # Filter and deduplicate valid four-digit years
-    valid_four_digit_years = [
-        int(year) for year in four_digit_years if earliest_year <= int(year) <= current_year
-    ]
-
-    # Combine and deduplicate all valid years
-    all_valid_years = sorted(set(valid_four_digit_years + converted_two_digit_years))
-
-    return all_valid_years
 
 
 def create_or_open_index(index_name, check_access=True):
@@ -5660,13 +5625,7 @@ def create_or_open_index(index_name, check_access=True):
 
     # Create or open the target index
     index_folder = os.path.join(INDEX_FOLDER, index_name)
-    schema = Schema(
-        id=ID(stored=True, unique=True),  # Use the content hash as a unique identifier
-        title=TEXT(stored=True),
-        path=TEXT(stored=True),
-        content=TEXT(stored=True),
-        years=TEXT(stored=True)
-    )
+    schema = create_index_schema()
 
     try:
         if not os.path.exists(index_folder):
@@ -5694,90 +5653,16 @@ def create_or_open_index(index_name, check_access=True):
         logging.error(f"Unexpected error in create_or_open_index: {str(e)}", exc_info=True)
         raise
 
-PDF_MISSING_PAGES_MESSAGE = (
-    "PDF has no readable page tree (/Pages); it may be malformed or not a standard page-based PDF"
-)
 
 
-def is_missing_pdf_pages_error(error):
-    return isinstance(error, KeyError) and str(error).strip("'\"") == "/Pages"
 
 
-def format_pdf_read_error(error):
-    if is_missing_pdf_pages_error(error):
-        return PDF_MISSING_PAGES_MESSAGE
-    return str(error) or error.__class__.__name__
 
 
-def pdf_missing_readable_page_tree(file_path):
-    try:
-        reader = PdfReader(file_path)
-        len(reader.pages)
-        return False
-    except Exception as e:
-        return is_missing_pdf_pages_error(e)
 
 
-def searchable_title_text(file_title):
-    return re.sub(r"[_\W]+", " ", file_title or "", flags=re.UNICODE).strip()
 
 
-def build_index_document(file_path, file_title, indexed_path=None, document_id=None, allow_metadata_only=False):
-    """
-    Extracts searchable fields for a PDF before writing them into Whoosh.
-    """
-    all_years = set()
-    all_content = []
-    metadata_only = False
-
-    try:
-        reader = PdfReader(file_path)
-        page_count = len(reader.pages)
-    except Exception as e:
-        if allow_metadata_only and is_missing_pdf_pages_error(e):
-            logger.warning(
-                "Indexing PDF without page content because its page tree is unreadable: %s: %s",
-                file_path,
-                format_pdf_read_error(e),
-            )
-            reader = None
-            page_count = 0
-            metadata_only = True
-        else:
-            raise RuntimeError(f"Unable to read PDF pages: {format_pdf_read_error(e)}") from e
-
-    for page_num in range(page_count):
-        try:
-            page = reader.pages[page_num]
-            content = page.extract_text() or ""
-        except Exception as e:
-            logger.warning(f"Text extraction failed on page {page_num + 1} of {file_path}: {e}")
-            content = ""  # fallback so indexing continues
-        all_content.append(content)
-        all_years.update(extract_years_from_text(content))
-
-    all_years.update(extract_years_from_title(file_title))
-    content_parts = list(all_content)
-    for title_text in (file_title, searchable_title_text(file_title)):
-        if title_text and title_text not in content_parts:
-            content_parts.append(title_text)
-    full_content = "\n".join(content_parts)
-    if metadata_only:
-        try:
-            content_hash = calculate_file_hash(file_path)
-        except Exception:
-            content_hash = hashlib.sha256(file_title.encode("utf-8", errors="replace")).hexdigest()
-    else:
-        content_hash = calculate_text_hash(file_path)
-
-    return {
-        "id": document_id or content_hash,
-        "title": file_title,
-        "path": indexed_path or file_path,
-        "content": full_content,
-        "years": ",".join(map(str, sorted(all_years))),
-        "content_hash": content_hash,
-    }
 
 
 def index_document_for_schema(ix, index_document):
@@ -8263,25 +8148,6 @@ def is_pdf_searchable(pdf_path):
     return False  # PDF is not searchable
 
 
-def calculate_text_hash(file_path):
-    """
-    Calculate a hash based on the extracted text content and the file size of a PDF.
-    """
-    hash_sha256 = hashlib.sha256()
-    try:
-        reader = PdfReader(file_path)
-        for i, page in enumerate(reader.pages):
-            try:
-                if not hasattr(page, "extract_text"):
-                    logger.warning(f"Skipping non-standard page object at index {i} in {file_path}")
-                    continue
-                content = page.extract_text() or ""
-                hash_sha256.update(content.encode("utf-8", errors="replace"))
-            except Exception as e:
-                logger.warning(f"Failed to extract text from page {i + 1} in {file_path}: {e}")
-    except Exception as e:
-        logger.error(f"Error extracting text or size for hash calculation: {e}")
-    return hash_sha256.hexdigest()
 
 
 SIMILARITY_STOP_WORDS = {
@@ -9096,13 +8962,7 @@ def perform_maintenance_task(index_name, action, task_id):
             os.makedirs(index_path, exist_ok=True)
             save_index_config(index_name, index_config, validate=False)
 
-            schema = Schema(
-                id=ID(stored=True, unique=True),
-                title=TEXT(stored=True),
-                path=TEXT(stored=True),
-                content=TEXT(stored=True),
-                years=TEXT(stored=True)
-            )
+            schema = create_index_schema()
             ix = index.create_in(index_path, schema)
 
             writer = ix.writer()
@@ -10318,6 +10178,558 @@ def resume_paused_indexing_task(task_id, state):
     return False
 
 
+# ---------------------------------------------------------------------------
+# Remote index workers (see remote_workers.py and docs/remote-workers.md)
+# ---------------------------------------------------------------------------
+
+REMOTE_WORKER_STATE_DIR = os.environ.get(
+    "REMOTE_WORKER_STATE_DIR", os.path.dirname(ACCESS_CONFIG_PATH) or "."
+)
+remote_worker_store = RemoteWorkerStore(
+    os.path.join(REMOTE_WORKER_STATE_DIR, "remote_workers.json"),
+    os.path.join(REMOTE_WORKER_STATE_DIR, "remote_worker_jobs"),
+)
+# Inside INDEX_FOLDER, so the finished index can be swapped in with a rename.
+REMOTE_WORKER_STAGING_FOLDER = os.path.join(INDEX_FOLDER, REMOTE_WORKER_STAGING_DIRNAME)
+REMOTE_WORKER_MAX_UPLOAD_BYTES = int(os.environ.get("REMOTE_WORKER_MAX_UPLOAD_BYTES", str(20 * 1024 ** 3)))
+REMOTE_WORKER_UPLOAD_CHUNK = 1024 * 1024
+REMOTE_WORKER_RESULT_NAME = "result.tar.gz"
+# Unpacking a result stops before the disk is full.
+REMOTE_WORKER_MIN_FREE_BYTES = 512 * 1024 * 1024
+
+
+# Task states while the work is on another computer. The server itself is idle and
+# may restart or be updated then, so they differ from "queued" and "processing".
+REMOTE_TASK_WAITING = "waiting"
+REMOTE_TASK_RUNNING = "remote"
+
+
+def list_index_pdf_files(index_name):
+    """The local PDFs a rebuild indexes, as manifest entries."""
+    pdf_folder = os.path.join(PDF_FOLDER, index_name)
+    entries = []
+    if not os.path.isdir(pdf_folder):
+        return entries
+    for name in sorted(os.listdir(pdf_folder)):
+        path = os.path.join(pdf_folder, name)
+        if not name.lower().endswith(".pdf") or not os.path.isfile(path):
+            continue
+        stat = os.stat(path)
+        entries.append({"n": len(entries), "name": name, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns})
+    return entries
+
+
+def public_remote_job(job):
+    return {
+        key: job.get(key)
+        for key in ("id", "index_name", "task_id", "worker_id", "state", "created_at", "claimed_by",
+                    "claimed_at", "finished_at", "progress", "error", "file_count")
+    }
+
+
+def fail_remote_job_task(job, message):
+    update_task_status(job["task_id"], "failed", message=message, index_name=job["index_name"],
+                       result={"action": "remote_rebuild", "job_id": job["id"]})
+
+
+def expire_remote_worker_jobs():
+    for job in remote_worker_store.expire_stale_jobs():
+        if job["state"] == "failed":
+            fail_remote_job_task(job, f"Remote rebuild failed: {job['error']} The index is unchanged.")
+        else:
+            update_task_status(job["task_id"], REMOTE_TASK_WAITING,
+                               message=f"{job['error']} Waiting for a remote worker to start again...",
+                               index_name=job["index_name"],
+                               result={"action": "remote_rebuild", "job_id": job["id"],
+                                       "file_count": job["file_count"]})
+
+
+def remote_worker_error(error):
+    if isinstance(error, PermissionError):
+        return jsonify({"error": str(error) or "Access denied"}), 403
+    if isinstance(error, KeyError):
+        return jsonify({"error": str(error).strip("'\"") or "Not found"}), 404
+    if isinstance(error, ValueError):
+        return jsonify({"error": str(error)}), 400
+    logger.error("Remote worker request failed: %s", error, exc_info=True)
+    return jsonify({"error": "Internal server error"}), 500
+
+
+@app.route("/admin/remote-workers", methods=["GET"])
+def admin_list_remote_workers():
+    try:
+        ensure_admin_access()
+        expire_remote_worker_jobs()
+        return jsonify({
+            "workers": remote_worker_store.list_workers(),
+            "jobs": [public_remote_job(job) for job in remote_worker_store.list_jobs()],
+            "online_seconds": WORKER_ONLINE_SECONDS,
+            "protocol": WORKER_PROTOCOL_VERSION,
+            "index_format": INDEX_FORMAT_VERSION,
+            # Image tag of this server (baked into released images); workers should run the same one.
+            "server_version": os.environ.get("PDFSEARCH_VERSION", ""),
+        })
+    except Exception as error:
+        return remote_worker_error(error)
+
+
+@app.route("/admin/remote-workers", methods=["POST"])
+def admin_create_remote_worker():
+    try:
+        ensure_admin_access()
+        data = request.get_json(silent=True) or {}
+        worker, token = remote_worker_store.create_worker(data.get("name"))
+        logger.info("Remote worker '%s' (%s) was added.", worker["name"], worker["id"])
+        # The token is shown once; only its hash is stored.
+        response = jsonify({"worker": worker, "token": token})
+        response.cache_control.no_store = True
+        return response, 201
+    except Exception as error:
+        return remote_worker_error(error)
+
+
+@app.route("/admin/remote-workers/<worker_id>", methods=["DELETE"])
+def admin_delete_remote_worker(worker_id):
+    try:
+        ensure_admin_access()
+        deleted, failed_jobs = remote_worker_store.delete_worker(worker_id)
+        if not deleted:
+            raise KeyError("Unknown worker")
+        for job in failed_jobs:
+            fail_remote_job_task(job, "Remote rebuild failed: the worker was removed. The index is unchanged.")
+        logger.info("Remote worker %s was removed.", worker_id)
+        return jsonify({"deleted": worker_id})
+    except Exception as error:
+        return remote_worker_error(error)
+
+
+@app.route("/admin/remote-workers/jobs", methods=["POST"])
+def admin_create_remote_rebuild():
+    try:
+        ensure_admin_access()
+        data = request.get_json(silent=True) or {}
+        index_name = validate_index_name(data.get("index_name"))
+        ensure_index_access(index_name, action="write")
+        worker_id = data.get("worker_id") or None
+        if not os.path.isdir(os.path.join(INDEX_FOLDER, index_name)):
+            raise KeyError(f"Index does not exist: {index_name}")
+        if not index_accepts_uploads(index_name, load_index_config(index_name)):
+            raise ValueError("Only indexes with uploaded PDFs can be rebuilt on a remote worker.")
+        if remote_worker_store.active_job_for_index(index_name):
+            raise ValueError("A remote rebuild of this index is already queued or running.")
+        files = list_index_pdf_files(index_name)
+        task_id = str(uuid.uuid4())
+        job = remote_worker_store.create_job(index_name, task_id, files, worker_id=worker_id)
+        waiting = "Waiting for a remote worker"
+        if worker_id and not remote_worker_store.worker_online(worker_id):
+            waiting += " (it is offline right now; the job starts when it reports in)"
+        update_task_status(task_id, REMOTE_TASK_WAITING, message=f"{waiting}...", index_name=index_name,
+                           result={"action": "remote_rebuild", "job_id": job["id"], "file_count": len(files)})
+        logger.info("Remote rebuild of '%s' queued as job %s (%d files).", index_name, job["id"], len(files))
+        return jsonify({"job": public_remote_job(job), "task_id": task_id}), 202
+    except Exception as error:
+        return remote_worker_error(error)
+
+
+@app.route("/admin/remote-workers/jobs/<job_id>/cancel", methods=["POST"])
+def admin_cancel_remote_rebuild(job_id):
+    try:
+        ensure_admin_access()
+        job = remote_worker_store.finish_job(job_id, "cancelled", "Cancelled by an admin.",
+                                             expected_states=("queued",) + WORKER_JOB_STATES)
+        if job is None:
+            raise ValueError("Only queued or running jobs can be cancelled.")
+        update_task_status(job["task_id"], "failed", message="Remote rebuild cancelled. The index is unchanged.",
+                           index_name=job["index_name"], result={"action": "remote_rebuild", "job_id": job_id})
+        return jsonify({"job": public_remote_job(job)})
+    except Exception as error:
+        return remote_worker_error(error)
+
+
+def current_remote_worker():
+    header = request.headers.get("Authorization", "")
+    if not header.startswith("Bearer "):
+        raise PermissionError("Missing worker token")
+    worker = remote_worker_store.authenticate(header[len("Bearer "):].strip())
+    if worker is None:
+        raise PermissionError("Invalid worker token")
+    return worker
+
+
+def remote_worker_incompatibility(info):
+    if info.get("protocol") != WORKER_PROTOCOL_VERSION:
+        return "The worker speaks another protocol version. Run the same image version as the server."
+    if info.get("index_format") != INDEX_FORMAT_VERSION:
+        return "The worker builds another index format. Run the same image version as the server."
+    return None
+
+
+def held_remote_job(job_id, worker):
+    job = remote_worker_store.job_for_worker(job_id, worker["id"])
+    if job is None:
+        # Cancelled, expired, or not this worker's job: the worker stops.
+        return None, (jsonify({"error": "This job is no longer assigned to this worker."}), 409)
+    return job, None
+
+
+@app.route("/worker/heartbeat", methods=["POST"])
+def remote_worker_heartbeat():
+    try:
+        worker = current_remote_worker()
+        info = request.get_json(silent=True) or {}
+        public = remote_worker_store.heartbeat(worker["id"], info)
+        expire_remote_worker_jobs()
+        return jsonify({
+            "worker": public,
+            "compatible": remote_worker_incompatibility(info) is None,
+            "reason": remote_worker_incompatibility(info),
+            "heartbeat_seconds": WORKER_HEARTBEAT_SECONDS,
+        })
+    except Exception as error:
+        return remote_worker_error(error)
+
+
+@app.route("/worker/jobs/claim", methods=["POST"])
+def remote_worker_claim_job():
+    try:
+        worker = current_remote_worker()
+        info = request.get_json(silent=True) or {}
+        remote_worker_store.heartbeat(worker["id"], info)
+        reason = remote_worker_incompatibility(info)
+        if reason:
+            return jsonify({"error": reason}), 409
+        expire_remote_worker_jobs()
+        job, failed_jobs = remote_worker_store.claim_job(worker["id"])
+        for failed_job in failed_jobs:
+            fail_remote_job_task(failed_job, f"Remote rebuild failed: {failed_job['error']} The index is unchanged.")
+        if job is None:
+            return "", 204
+        files = remote_worker_store.load_manifest(job["id"])
+        update_task_status(job["task_id"], REMOTE_TASK_RUNNING,
+                           message=f"Remote worker '{worker['name']}' is rebuilding the index...",
+                           index_name=job["index_name"],
+                           result={"action": "remote_rebuild", "job_id": job["id"], "worker": worker["name"],
+                                   "file_count": len(files)})
+        logger.info("Remote worker '%s' claimed job %s.", worker["name"], job["id"])
+        return jsonify({"job": {
+            "id": job["id"],
+            "index_name": job["index_name"],
+            "index_format": INDEX_FORMAT_VERSION,
+            # Paths are stored in the index as the server sees them.
+            "pdf_folder": os.path.join(PDF_FOLDER, job["index_name"]),
+            "files": files,
+        }})
+    except Exception as error:
+        return remote_worker_error(error)
+
+
+@app.route("/worker/jobs/<job_id>/files/<int:file_number>", methods=["GET"])
+def remote_worker_download_file(job_id, file_number):
+    try:
+        worker = current_remote_worker()
+        job, conflict = held_remote_job(job_id, worker)
+        if conflict:
+            return conflict
+        files = remote_worker_store.load_manifest(job_id)
+        if not 0 <= file_number < len(files):
+            raise KeyError("Unknown file")
+        pdf_folder = os.path.join(PDF_FOLDER, job["index_name"])
+        path = os.path.join(pdf_folder, files[file_number]["name"])
+        if not path_within(pdf_folder, path) or not os.path.isfile(path):
+            raise KeyError("The file no longer exists")
+        return send_file(path, mimetype="application/pdf", conditional=False)
+    except Exception as error:
+        return remote_worker_error(error)
+
+
+@app.route("/worker/jobs/<job_id>/progress", methods=["POST"])
+def remote_worker_progress(job_id):
+    try:
+        worker = current_remote_worker()
+        job, conflict = held_remote_job(job_id, worker)
+        if conflict:
+            return conflict
+        data = request.get_json(silent=True) or {}
+        done = max(0, int(data.get("done") or 0))
+        total = max(0, int(data.get("total") or job.get("file_count") or 0))
+        phase = str(data.get("phase") or "indexing")[:40]
+        remote_worker_store.update_job(job_id, expected_states=WORKER_JOB_STATES, state="building",
+                                       progress={"done": done, "total": total, "phase": phase,
+                                                 "updated_at": time.time()})
+        update_task_status(job["task_id"], REMOTE_TASK_RUNNING,
+                           message=f"Remote worker '{worker['name']}': {phase} {done}/{total} documents",
+                           index_name=job["index_name"],
+                           result={"action": "remote_rebuild", "job_id": job_id, "worker": worker["name"],
+                                   "done": done, "total": total})
+        return jsonify({"ok": True})
+    except Exception as error:
+        return remote_worker_error(error)
+
+
+@app.route("/worker/jobs/<job_id>/fail", methods=["POST"])
+def remote_worker_fail(job_id):
+    try:
+        worker = current_remote_worker()
+        data = request.get_json(silent=True) or {}
+        error_text = str(data.get("error") or "Unknown error")[:1000]
+        job = remote_worker_store.job_for_worker(job_id, worker["id"])
+        if job is None:
+            return jsonify({"ok": True})
+        remote_worker_store.finish_job(job_id, "failed", error_text, expected_states=WORKER_JOB_STATES)
+        fail_remote_job_task(job, f"Remote rebuild failed on '{worker['name']}': {error_text}. The index is unchanged.")
+        return jsonify({"ok": True})
+    except Exception as error:
+        return remote_worker_error(error)
+
+
+@app.route("/worker/jobs/<job_id>/result", methods=["PUT"])
+def remote_worker_upload_result(job_id):
+    try:
+        worker = current_remote_worker()
+        job, conflict = held_remote_job(job_id, worker)
+        if conflict:
+            return conflict
+        length = request.content_length
+        if length is not None and length > REMOTE_WORKER_MAX_UPLOAD_BYTES:
+            return jsonify({"error": "The result is too large"}), 413
+        os.makedirs(REMOTE_WORKER_STAGING_FOLDER, exist_ok=True)
+        handle, upload_path = tempfile.mkstemp(dir=REMOTE_WORKER_STAGING_FOLDER, prefix="upload-")
+        try:
+            received = 0
+            with os.fdopen(handle, "wb") as output:
+                while True:
+                    chunk = request.stream.read(REMOTE_WORKER_UPLOAD_CHUNK)
+                    if not chunk:
+                        break
+                    received += len(chunk)
+                    if received > REMOTE_WORKER_MAX_UPLOAD_BYTES:
+                        return jsonify({"error": "The result is too large"}), 413
+                    output.write(chunk)
+            if length is not None and received != length:
+                # 503: the worker sends the result again.
+                return jsonify({"error": "The upload was incomplete"}), 503
+            if remote_worker_store.update_job(job_id, expected_states=WORKER_JOB_STATES, state="uploaded",
+                                              worker_name=worker["name"]) is None:
+                return jsonify({"error": "This job is no longer assigned to this worker."}), 409
+            try:
+                staging = os.path.join(REMOTE_WORKER_STAGING_FOLDER, job_id)
+                shutil.rmtree(staging, ignore_errors=True)
+                os.makedirs(staging)
+                os.replace(upload_path, os.path.join(staging, REMOTE_WORKER_RESULT_NAME))
+            except OSError as error:
+                remote_worker_store.finish_job(job_id, "failed", str(error))
+                fail_remote_job_task(job, f"Remote rebuild failed: {error}. The index is unchanged.")
+                raise
+        finally:
+            if os.path.exists(upload_path):
+                os.remove(upload_path)
+        update_task_status(job["task_id"], "processing",
+                           message=f"Remote worker '{worker['name']}' finished. Applying the new index...",
+                           index_name=job["index_name"],
+                           result={"action": "remote_rebuild", "job_id": job_id, "worker": worker["name"]})
+        task_queue.enqueue(job["index_name"], apply_remote_rebuild, job_id, worker["name"])
+        return jsonify({"ok": True}), 202
+    except Exception as error:
+        return remote_worker_error(error)
+
+
+def validate_remote_index(index_dir, summary, job, manifest):
+    """
+    Check a worker's result before it goes live: every stored document must be
+    one of the job's files, with the title and path this server would store.
+    """
+    if summary.get("protocol") != WORKER_PROTOCOL_VERSION or summary.get("index_format") != INDEX_FORMAT_VERSION:
+        raise ValueError("The result was built by an incompatible worker version")
+    if summary.get("job_id") != job["id"] or summary.get("index_name") != job["index_name"]:
+        raise ValueError("The result belongs to another job")
+    if not index.exists_in(index_dir):
+        raise ValueError("The result contains no index")
+    files = {entry["n"]: entry["name"] for entry in manifest}
+    pdf_folder = os.path.join(PDF_FOLDER, job["index_name"])
+    expected = {}
+    for document in summary["documents"]:
+        name = files.get(document.get("file")) if isinstance(document, dict) else None
+        doc_id = document.get("id") if name else None
+        if not name or not isinstance(doc_id, str) or doc_id in expected:
+            raise ValueError("The result summary lists unexpected documents")
+        expected[doc_id] = (name, os.path.join(pdf_folder, name))
+    schema = create_index_schema()
+    read_index_segments(index_dir, schema)
+    # The server's own schema, not the one in the uploaded file.
+    ix = index.open_dir(index_dir, schema=schema)
+    with ix.searcher() as searcher:
+        reader = searcher.reader()
+        seen = set()
+        for docnum in reader.all_doc_ids():
+            stored = reader.stored_fields(docnum)
+            if (set(stored) != set(schema.names())
+                    or any(not isinstance(value, str) for value in stored.values())
+                    or expected.get(stored["id"]) != (stored["title"], stored["path"])):
+                raise ValueError("The result index does not match its summary")
+            seen.add(stored["id"])
+        indexed_ids = {term.decode("utf-8") if isinstance(term, bytes) else term
+                       for term in searcher.lexicon("id")}
+        if len(seen) != searcher.doc_count() or seen != set(expected) or indexed_ids != seen:
+            raise ValueError("The result index does not match its summary")
+    return ix
+
+
+def apply_remote_changes(ix, job, manifest, summary):
+    """
+    Bring the worker's index up to date with the PDFs on the server: files
+    changed, added or removed since the job started, and files the worker did
+    not get. Returns (added, removed, failed).
+    """
+    index_name = job["index_name"]
+    current = {entry["name"]: entry for entry in list_index_pdf_files(index_name)}
+    snapshot = {entry["name"]: entry for entry in manifest}
+    failed_items = [item for item in summary.get("failed") or [] if isinstance(item, dict)]
+    ids_by_file = {document["file"]: document["id"] for document in summary["documents"]}
+    handled = set(ids_by_file) | {item.get("n") for item in failed_items}
+    removed = [entry for entry in manifest
+               if entry["name"] not in current
+               or manifest_entry_key(current[entry["name"]]) != manifest_entry_key(entry)]
+    added = [entry for name, entry in current.items()
+             if name not in snapshot
+             or manifest_entry_key(snapshot[name]) != manifest_entry_key(entry)
+             or snapshot[name]["n"] not in handled]
+    added_names = {entry["name"] for entry in added}
+    failed = [{"file": str(item.get("name")), "error": str(item.get("error"))} for item in failed_items
+              if item.get("name") in current and item.get("name") not in added_names]
+    if not removed and not added:
+        return added, removed, failed
+
+    update_task_status(job["task_id"], "processing",
+                       message=f"Applying {len(added)} new and {len(removed)} removed documents...",
+                       index_name=index_name)
+    # A removed file may have hidden another file with the same text.
+    if any(entry["n"] in ids_by_file for entry in removed):
+        duplicates = [item["file"] for item in failed if "already indexed" in item["error"]]
+        added += [current[name] for name in duplicates]
+        failed = [item for item in failed if item["file"] not in duplicates]
+    taken_ids = set(ids_by_file.values())
+    writer = ix.writer()
+    try:
+        for entry in removed:
+            doc_id = ids_by_file.get(entry["n"])
+            if doc_id is not None:
+                writer.delete_by_term("id", doc_id)
+                taken_ids.discard(doc_id)
+        pdf_folder = os.path.join(PDF_FOLDER, index_name)
+        for entry in added:
+            path = os.path.join(pdf_folder, entry["name"])
+            try:
+                document = build_index_document(path, entry["name"])
+                if document["id"] in taken_ids:
+                    raise DuplicateDocumentError("Duplicate file detected — error: already indexed")
+                writer.update_document(**index_document_for_schema(ix, document))
+                taken_ids.add(document["id"])
+            except Exception as error:
+                failed.append({"file": entry["name"], "error": str(error)})
+        writer.commit()
+    except BaseException:
+        writer.cancel()
+        raise
+    return added, removed, failed
+
+
+def apply_remote_rebuild(job_id, worker_name):
+    """
+    Runs in the index's task queue, so no other write to this index runs at the
+    same time. Validates the worker's index, applies the changes made on the
+    server since the job started, then installs it as the next index generation.
+    Until then the live index stays untouched.
+    """
+    job = remote_worker_store.update_job(job_id, expected_states=("uploaded",), state="applying")
+    if job is None:
+        return
+    index_name, task_id = job["index_name"], job["task_id"]
+    index_path = os.path.join(INDEX_FOLDER, index_name)
+    staging = os.path.join(REMOTE_WORKER_STAGING_FOLDER, job_id)
+    installed = False
+    try:
+        if not os.path.isdir(index_path):
+            raise ValueError("The index no longer exists")
+        max_bytes = min(REMOTE_WORKER_MAX_UPLOAD_BYTES * 4,
+                        max(0, shutil.disk_usage(staging).free - REMOTE_WORKER_MIN_FREE_BYTES))
+        summary = extract_index_archive(os.path.join(staging, REMOTE_WORKER_RESULT_NAME),
+                                        os.path.join(staging, "result"), max_bytes=max_bytes)
+        new_index_dir = os.path.join(staging, "result", REMOTE_WORKER_ARCHIVE_INDEX_DIR)
+        manifest = remote_worker_store.load_manifest(job_id)
+        ix = validate_remote_index(new_index_dir, summary, job, manifest)
+        added, removed, failed = apply_remote_changes(ix, job, manifest, summary)
+        with ix.searcher() as searcher:
+            document_count = searcher.doc_count()
+        backup_path = os.path.join(REMOTE_WORKER_STAGING_FOLDER, "previous", index_name)
+        install_index_files(new_index_dir, index_path, backup_path, create_index_schema())
+        installed = True
+        ensure_document_metadata(index_name)
+        cloud_result = None
+        if index_has_cloud_source(index_name, load_index_config(index_name)):
+            update_task_status(task_id, "processing", message="New index is live. Syncing cloud folder...",
+                               index_name=index_name)
+            cloud_result = sync_cloud_documents(index_name, task_id, reason="remote_rebuild",
+                                                manage_coordinator=False)
+        result = {
+            "action": "remote_rebuild",
+            "job_id": job_id,
+            "worker": worker_name,
+            "document_count": document_count,
+            "failed_files": [item["file"] for item in failed],
+            "failed_details": failed,
+            "applied_on_server": {"added": len(added), "removed": len(removed)},
+            "worker_seconds": summary.get("duration_seconds"),
+            "previous_index_backup": backup_path,
+            "cloud_sync": cloud_result,
+        }
+        update_task_status(task_id, "done", message=f"Remote rebuild by '{worker_name}' completed.",
+                           result=result, index_name=index_name)
+        remote_worker_store.finish_job(job_id, "done")
+        logger.info("Remote rebuild of '%s' by '%s' is live (job %s).", index_name, worker_name, job_id)
+    except Exception as error:
+        logger.error("Applying remote rebuild %s failed: %s", job_id, error, exc_info=True)
+        remote_worker_store.finish_job(job_id, "failed", str(error))
+        if installed:
+            message = f"The new index is live, but a later step failed: {error}. Run a cloud sync or 'verify' to finish."
+        else:
+            message = f"Remote rebuild could not be applied: {error}. The index is unchanged."
+        fail_remote_job_task(job, message)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def recover_remote_worker_jobs_on_startup():
+    """
+    Jobs on a worker simply continue. An uploaded result is applied now; if the
+    server stopped while it applied one, the job fails instead of trying again
+    and again. The live index is complete in either case.
+    """
+    try:
+        jobs = remote_worker_store.list_jobs()
+        for job in jobs:
+            staging = os.path.join(REMOTE_WORKER_STAGING_FOLDER, job["id"])
+            if job["state"] == "uploaded" and os.path.isfile(os.path.join(staging, REMOTE_WORKER_RESULT_NAME)):
+                update_task_status(job["task_id"], "processing", message="Applying the new index...",
+                                   index_name=job["index_name"],
+                                   result={"action": "remote_rebuild", "job_id": job["id"]})
+                task_queue.enqueue(job["index_name"], apply_remote_rebuild, job["id"], job.get("worker_name") or "")
+            elif job["state"] in ("uploaded", "applying"):
+                remote_worker_store.finish_job(job["id"], "failed", "The server restarted while applying the result.")
+                fail_remote_job_task(job, "Remote rebuild failed: the server restarted while applying the result.")
+                shutil.rmtree(staging, ignore_errors=True)
+            elif job["state"] == "queued":
+                update_task_status(job["task_id"], REMOTE_TASK_WAITING, message="Waiting for a remote worker...",
+                                   index_name=job["index_name"],
+                                   result={"action": "remote_rebuild", "job_id": job["id"],
+                                           "file_count": job["file_count"]})
+        if os.path.isdir(REMOTE_WORKER_STAGING_FOLDER):
+            for name in os.listdir(REMOTE_WORKER_STAGING_FOLDER):
+                if name.startswith("upload-"):
+                    os.remove(os.path.join(REMOTE_WORKER_STAGING_FOLDER, name))
+    except Exception:
+        logger.warning("Unable to recover remote worker jobs", exc_info=True)
+
+
 def resume_paused_indexing_jobs_on_startup():
     paused_tasks = list_paused_indexing_tasks()
     for task_id, state in paused_tasks.items():
@@ -10329,6 +10741,7 @@ def resume_paused_indexing_jobs_on_startup():
 
 
 resume_paused_indexing_jobs_on_startup()
+recover_remote_worker_jobs_on_startup()
 
 
 if get_backup_config().get("enabled") and not parse_bool(os.environ.get("DISABLE_BACKUP_SCHEDULER")):
