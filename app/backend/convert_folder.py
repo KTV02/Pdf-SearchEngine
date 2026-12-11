@@ -26,6 +26,11 @@ logger = logging.getLogger(__name__)
 pytesseract.tesseract_cmd = '/usr/bin/tesseract'
 poppler_path = '/usr/bin/'  # Adjust for your Raspberry Pi environment
 
+# Tesseract loads the German and the English model together and picks the better
+# match for every word, so German, English and mixed documents need no setting.
+# Both language packs are installed in the backend image.
+OCR_LANGUAGES = "deu+eng"
+
 # Define thresholds for resource usage (adjust as needed for your Pi)
 CPU_THRESHOLD = 75  # Max CPU usage percentage
 MEMORY_THRESHOLD = 95  # Max memory usage percentage
@@ -166,7 +171,7 @@ def convert_pdf_to_searchable(input_pdf_path, output_pdf_path, should_pause=None
                 corrected_image = correct_image_orientation(image)
 
                 # Perform OCR on the corrected image
-                pdf_bytes = image_to_pdf_or_hocr(corrected_image, extension='pdf', lang='deu')
+                pdf_bytes = image_to_pdf_or_hocr(corrected_image, extension='pdf', lang=OCR_LANGUAGES)
                 page_stream = BytesIO(pdf_bytes)
                 ocr_page = PdfReader(page_stream)
                 writer.add_page(ocr_page.pages[0])
