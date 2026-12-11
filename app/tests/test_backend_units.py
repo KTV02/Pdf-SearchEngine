@@ -1443,6 +1443,672 @@ def test_similar_documents_from_uploaded_pdf_returns_matches(backend_module, mon
     assert response.json["results"][0]["id"] == "same-company"
 
 
+def build_filler_text(prefix, line_count):
+    return "\n".join(
+        f"Position {prefix}{index} Artikel {prefix}artikel{index} Menge {index}"
+        for index in range(line_count)
+    )
+
+
+def test_similar_documents_finds_invoice_in_middle_of_bundled_pdf(backend_module):
+    ix, _ = backend_module.create_or_open_index("test_index", check_access=False)
+    writer = ix.writer()
+    bundled_content = "\n".join([
+        "Alpha Versand GmbH Seeweg 3 Kiel Rechnung",
+        build_filler_text("alpha", 120),
+        "Zebrafutter Handelshaus Moorstrasse 12 Bremen Rechnung Zebrafutter",
+        build_filler_text("zebra", 120),
+        "Omega Moebel KG Bergstrasse 7 Ulm Rechnung",
+        build_filler_text("omega", 120),
+    ])
+    assert len(bundled_content) > 3 * 3000
+    writer.update_document(
+        id="bundled",
+        title="sammelrechnungen.pdf",
+        path="/tmp/sammelrechnungen.pdf",
+        content=bundled_content,
+        years="2024",
+    )
+    writer.update_document(
+        id="zebra-invoice",
+        title="zebra_2023.pdf",
+        path="/tmp/zebra_2023.pdf",
+        content="Zebrafutter Handelshaus Moorstrasse 12 Bremen Rechnung Zebrafutter",
+        years="2023",
+    )
+    writer.update_document(
+        id="unrelated",
+        title="utility-a.pdf",
+        path="/tmp/utility-a.pdf",
+        content="Stadtwerke Kassel Abschlag Strom Rechnung",
+        years="2023",
+    )
+    writer.commit()
+
+    client = backend_module.app.test_client()
+    response = client.get(
+        "/similar-documents",
+        query_string={"index_name": "test_index", "id": "bundled", "limit": 5},
+        headers=BYPASS_HEADERS,
+    )
+
+    assert response.status_code == 200
+    assert "zebrafutter" in response.json["terms"]
+    assert response.json["results"][0]["id"] == "zebra-invoice"
+
+
+def test_similar_documents_uses_shared_invoice_number_and_date(backend_module):
+    ix, _ = backend_module.create_or_open_index("test_index", check_access=False)
+    writer = ix.writer()
+    writer.update_document(
+        id="invoice",
+        title="invoice-a.pdf",
+        path="/tmp/invoice-a.pdf",
+        content="Rechnung Nr 4711815 vom 03.02.2024 Betrag 1.234,56 EUR",
+        years="2024",
+    )
+    writer.update_document(
+        id="reminder",
+        title="reminder-a.pdf",
+        path="/tmp/reminder-a.pdf",
+        content="Zahlungserinnerung zur Rechnung 4711815 vom 03.02.2024",
+        years="2024",
+    )
+    writer.update_document(
+        id="other",
+        title="anderes.pdf",
+        path="/tmp/anderes.pdf",
+        content="Rechnung Nr 1000001 vom 09.09.2023 Betrag 10,00 EUR",
+        years="2023",
+    )
+    writer.commit()
+
+    client = backend_module.app.test_client()
+    response = client.get(
+        "/similar-documents",
+        query_string={"index_name": "test_index", "id": "invoice", "limit": 2},
+        headers=BYPASS_HEADERS,
+    )
+
+    assert response.status_code == 200
+    assert "4711815" in response.json["terms"]
+    assert "03.02.2024" in response.json["terms"]
+    assert response.json["results"][0]["id"] == "reminder"
+
+
+def test_similar_documents_matches_amount_as_phrase(backend_module):
+    ix, _ = backend_module.create_or_open_index("test_index", check_access=False)
+    writer = ix.writer()
+    writer.update_document(
+        id="invoice",
+        title="invoice-a.pdf",
+        path="/tmp/invoice-a.pdf",
+        content="Rechnung Gesamtbetrag 1.234,56 EUR",
+        years="2024",
+    )
+    writer.update_document(
+        id="same-amount",
+        title="kontoauszug.pdf",
+        path="/tmp/kontoauszug.pdf",
+        content="Kontoauszug Lastschrift 1.234,56 EUR",
+        years="2024",
+    )
+    writer.update_document(
+        id="scattered-parts",
+        title="liste.pdf",
+        path="/tmp/liste.pdf",
+        content="Liste 1.234 Stueck und 56 Kartons",
+        years="2024",
+    )
+    writer.commit()
+
+    with ix.searcher() as searcher:
+        selected = backend_module.select_similarity_terms(
+            searcher, ix.schema, "Gesamtbetrag 1.234,56 EUR", min_document_frequency=2
+        )
+    assert ("1.234,56", ("1.234", "56")) in selected
+    assert all(key != "1.234" for _, key in selected)
+
+    client = backend_module.app.test_client()
+    response = client.get(
+        "/similar-documents",
+        query_string={"index_name": "test_index", "id": "invoice", "limit": 5},
+        headers=BYPASS_HEADERS,
+    )
+
+    assert response.status_code == 200
+    assert "1.234,56" in response.json["terms"]
+    result_ids = [result["id"] for result in response.json["results"]]
+    assert result_ids[0] == "same-amount"
+    assert "scattered-parts" not in result_ids
+
+
+def test_search_matches_amount_only_when_parts_are_adjacent(backend_module):
+    ix, _ = backend_module.create_or_open_index("test_index", check_access=False)
+    writer = ix.writer()
+    writer.update_document(
+        id="exact",
+        title="exact.pdf",
+        path="/tmp/exact.pdf",
+        content="Betrag 123,45 EUR",
+        years="2024",
+    )
+    writer.update_document(
+        id="scattered",
+        title="scattered.pdf",
+        path="/tmp/scattered.pdf",
+        content="Haus 123 und Zimmer 45",
+        years="2024",
+    )
+    writer.commit()
+
+    client = backend_module.app.test_client()
+    response = client.get(
+        "/search",
+        query_string={"index_name": "test_index", "q": "123,45"},
+        headers=BYPASS_HEADERS,
+    )
+
+    assert response.status_code == 200
+    assert [result["id"] for result in response.json] == ["exact"]
+
+
+def test_similarity_candidates_keep_compound_numbers_together(backend_module):
+    from whoosh.fields import TEXT
+
+    candidates = list(backend_module.iter_similarity_candidates(
+        TEXT().analyzer,
+        "Rechnung RE-2024-00123 vom 03.02.2024 ueber 123,45 EUR (Mueller-Luedenscheidt)",
+    ))
+    assert ("rechnung", "rechnung") in candidates
+    assert (("re", "2024", "00123"), "re-2024-00123") in candidates
+    assert ("03.02.2024", "03.02.2024") in candidates
+    assert (("123", "45"), "123,45") in candidates
+    assert ("mueller", "mueller") in candidates
+    assert ("luedenscheidt", "luedenscheidt") in candidates
+
+
+def test_similarity_noise_filter_keeps_numbers_dates_and_identifiers(backend_module):
+    noise = backend_module.is_similarity_noise_term
+    assert noise("und")
+    assert noise("ab")
+    assert not noise("4711815")
+    assert not noise("03.02.2024")
+    assert not noise("1.234")
+    assert not noise("re2024")
+
+
+def test_similarity_terms_cover_end_of_very_long_document(backend_module):
+    ix, _ = backend_module.create_or_open_index("test_index", check_access=False)
+    writer = ix.writer()
+    filler_terms = [f"fuell{index}" for index in range(2000)]
+    writer.update_document(id="filler", title="filler.pdf", path="/tmp/filler.pdf",
+                           content=" ".join(filler_terms) + " zielwort", years="2024")
+    writer.update_document(id="other-a", title="a.pdf", path="/tmp/a.pdf", content="anderes", years="2024")
+    writer.update_document(id="other-b", title="b.pdf", path="/tmp/b.pdf", content="sonstiges", years="2024")
+    writer.commit()
+
+    lines = [
+        " ".join(filler_terms[(row * 10 + column) % len(filler_terms)] for column in range(10))
+        for row in range(10000)
+    ]
+    content = "\n".join(lines) + "\n" + " ".join(["zielwort"] * 5)
+
+    with ix.searcher() as searcher:
+        selected = backend_module.select_similarity_terms(searcher, ix.schema, content)
+
+    assert len(selected) <= backend_module.SIMILARITY_MAX_TERMS
+    assert ("zielwort", "zielwort") in selected
+
+
+def test_split_similarity_segments_covers_whole_text(backend_module):
+    content = "\n".join(f"zeile {index} " + "x" * 50 for index in range(400))
+    segments = backend_module.split_similarity_segments(content)
+    assert len(segments) > 1
+    assert "".join(segments) == content
+
+
+def test_ocr_passes_german_and_english_to_tesseract(monkeypatch, tmp_path):
+    import convert_folder
+    from PIL import Image
+
+    input_pdf = tmp_path / "input.pdf"
+    write_blank_pdf(input_pdf)
+    page_pdf = tmp_path / "page.pdf"
+    write_blank_pdf(page_pdf)
+    calls = []
+
+    def fake_ocr(image, extension, lang):
+        calls.append(lang)
+        return page_pdf.read_bytes()
+
+    monkeypatch.setattr(convert_folder, "get_pdf_page_count", lambda path: 1)
+    monkeypatch.setattr(convert_folder, "wait_for_resources", lambda: None)
+    monkeypatch.setattr(convert_folder, "convert_from_path", lambda *args, **kwargs: [Image.new("RGB", (10, 10))])
+    monkeypatch.setattr(convert_folder, "correct_image_orientation", lambda image: image)
+    monkeypatch.setattr(convert_folder, "image_to_pdf_or_hocr", fake_ocr)
+
+    convert_folder.convert_pdf_to_searchable(str(input_pdf), str(tmp_path / "out.pdf"))
+
+    assert calls == ["deu+eng"]
+
+
+def index_test_documents(backend_module, documents):
+    ix, _ = backend_module.create_or_open_index("test_index", check_access=False)
+    writer = ix.writer()
+    for doc_id, content in documents.items():
+        writer.update_document(id=doc_id, title=f"{doc_id}.pdf", path=f"/tmp/{doc_id}.pdf",
+                               content=content, years="2024")
+    writer.commit()
+    return ix
+
+
+def search_ids(backend_module, query):
+    response = backend_module.app.test_client().get(
+        "/search",
+        query_string={"index_name": "test_index", "q": query},
+        headers=BYPASS_HEADERS,
+    )
+    assert response.status_code == 200
+    return [result["id"] for result in response.json]
+
+
+def test_search_amount_also_finds_near_variants_ranked_after_exact(backend_module):
+    index_test_documents(backend_module, {
+        "exact": "Betrag 123,45 EUR",
+        "neighbour": "Betrag 123.46 EUR",
+    })
+    assert search_ids(backend_module, "123,45") == ["exact", "neighbour"]
+
+
+def test_search_long_number_matches_only_exactly(backend_module):
+    index_test_documents(backend_module, {
+        "exact": "Rechnung 4711815",
+        "neighbour": "Rechnung 4711816",
+    })
+    assert search_ids(backend_module, "4711815") == ["exact"]
+
+
+def test_search_short_identifier_also_finds_longer_identifiers(backend_module):
+    index_test_documents(backend_module, {
+        "exact": "Rechnung RE-123",
+        "longer": "Rechnung RE-123-4",
+    })
+    assert set(search_ids(backend_module, "RE-123")) == {"exact", "longer"}
+
+
+def test_search_keeps_and_semantics_for_hyphenated_words(backend_module):
+    index_test_documents(backend_module, {"separated": "alpha invoice beta"})
+    assert search_ids(backend_module, "alpha-beta") == ["separated"]
+
+
+def test_similarity_keeps_full_label_for_values_the_index_stores_lossy(backend_module):
+    from whoosh.fields import TEXT
+
+    candidates = list(backend_module.iter_similarity_candidates(
+        TEXT().analyzer, "Rechnung RE-1-123 Rabatt 12,5% Betrag 99,95"
+    ))
+    assert ("rechnung", "rechnung") in candidates
+    assert (("re", "123"), "re-1-123") in candidates
+    assert (("12",), "12,5") in candidates
+    assert (("99", "95"), "99,95") in candidates
+    assert "123" not in [key for key, _ in candidates]
+
+
+def test_similarity_links_invoices_sharing_a_lossy_identifier(backend_module):
+    ix = index_test_documents(backend_module, {
+        "source": "Rechnung RE-1-123",
+        "partner": "Mahnung RE-1-123",
+        "decoy": "Beleg RE-2-123",
+    })
+    with ix.searcher() as searcher:
+        selected = backend_module.select_similarity_terms(
+            searcher, ix.schema, "Rechnung RE-1-123", min_document_frequency=2
+        )
+    assert ("re-1-123", ("re", "123")) in selected
+
+    response = backend_module.app.test_client().get(
+        "/similar-documents",
+        query_string={"index_name": "test_index", "id": "source"},
+        headers=BYPASS_HEADERS,
+    )
+    assert response.status_code == 200
+    assert response.json["results"][0]["id"] == "partner"
+
+
+def test_exact_value_matcher_checks_whole_word_before_the_value(backend_module):
+    contains = backend_module.build_exact_value_matcher("RE-123")
+    assert contains("Nr.:RE-123 offen")
+    assert not contains("1" + "a" * 64 + "-RE-123")
+    assert not contains("RE-123-4")
+    assert backend_module.build_exact_value_matcher("RE_2024") is None
+
+
+def test_search_quoted_identifier_is_checked_against_stored_text(backend_module):
+    index_test_documents(backend_module, {
+        "wanted": "Rechnung RE-2024-1-00123",
+        "other": "Rechnung RE-2024-2-00123",
+    })
+    assert search_ids(backend_module, '"RE-2024-1-00123"') == ["wanted"]
+
+
+def test_similarity_ignores_terms_only_found_in_deleted_documents(backend_module):
+    ix = index_test_documents(backend_module, {
+        "source": "merchant sharedword",
+        "deleted": "merchant",
+        "live": "sharedword",
+    })
+    writer = ix.writer()
+    writer.delete_by_term("id", "deleted")
+    writer.commit(optimize=False)
+
+    with ix.searcher() as searcher:
+        assert searcher.doc_frequency("content", "merchant") == 2
+        selected = backend_module.select_similarity_terms(
+            searcher, ix.schema, "merchant sharedword", min_document_frequency=2
+        )
+
+    assert [key for _, key in selected] == ["sharedword"]
+
+
+def test_similarity_works_in_an_index_with_two_documents(backend_module):
+    index_test_documents(backend_module, {
+        "first": "Acme Werkzeug Rechnung",
+        "second": "Acme Werkzeug Gutschrift",
+    })
+    response = backend_module.app.test_client().get(
+        "/similar-documents",
+        query_string={"index_name": "test_index", "id": "first"},
+        headers=BYPASS_HEADERS,
+    )
+    assert response.status_code == 200
+    assert [result["id"] for result in response.json["results"]] == ["second"]
+
+
+def test_similarity_keeps_term_whose_frequency_is_inflated_by_deletions(backend_module):
+    documents = {f"filler-{index}": f"fuellwort{index}" for index in range(8)}
+    documents.update({"source": "seltenwort quelle", "partner": "seltenwort partner"})
+    documents.update({f"deleted-{index}": "seltenwort" for index in range(7)})
+    ix = index_test_documents(backend_module, documents)
+    writer = ix.writer()
+    for index in range(7):
+        writer.delete_by_term("id", f"deleted-{index}")
+    writer.commit(optimize=False)
+
+    with ix.searcher() as searcher:
+        assert searcher.doc_count() == 10
+        assert searcher.doc_frequency("content", "seltenwort") == 9
+        selected = backend_module.select_similarity_terms(
+            searcher, ix.schema, "seltenwort quelle", min_document_frequency=2
+        )
+
+    assert "seltenwort" in [key for _, key in selected]
+
+
+def test_similarity_does_not_link_identifier_with_dropped_character(backend_module):
+    ix = index_test_documents(backend_module, {
+        "source": "Rechnung RE-123",
+        "other": "Mahnung RE-2-123",
+    })
+    with ix.searcher() as searcher:
+        selected = backend_module.select_similarity_terms(
+            searcher, ix.schema, "Rechnung RE-123", min_document_frequency=2
+        )
+    assert ("re", "123") not in [key for _, key in selected]
+
+
+def test_similarity_keeps_long_numeric_compound_as_one_exact_value(backend_module):
+    from whoosh.fields import TEXT
+
+    candidates = list(backend_module.iter_similarity_candidates(
+        TEXT().analyzer, "Vorgang AB-12-34-56-78-90-12345"
+    ))
+    assert candidates == [
+        ("vorgang", "vorgang"),
+        (("ab", "12", "34", "56", "78", "90", "12345"), "ab-12-34-56-78-90-12345"),
+    ]
+
+
+def test_search_long_identifier_does_not_match_identifier_with_dropped_character(backend_module):
+    index_test_documents(backend_module, {
+        "wanted": "Rechnung RE-2024-1-00123",
+        "other": "Rechnung RE-2024-2-00123",
+    })
+    assert search_ids(backend_module, "RE-2024-1-00123") == ["wanted"]
+
+
+def test_search_word_with_dropped_digit_is_still_a_phrase(backend_module):
+    index_test_documents(backend_module, {
+        "adjacent": "alpha-1-beta receipt",
+        "separated": "alpha invoice beta receipt",
+    })
+    # Two words, so the single-value check does not apply; only the parser decides.
+    assert search_ids(backend_module, "alpha-1-beta receipt") == ["adjacent"]
+
+
+def test_search_keeps_identifier_with_underscore(backend_module):
+    index_test_documents(backend_module, {"wanted": "Vorgang RE_2024 erledigt"})
+    assert search_ids(backend_module, "RE_2024") == ["wanted"]
+
+
+def test_search_long_identifier_is_not_found_inside_a_longer_identifier(backend_module):
+    index_test_documents(backend_module, {
+        "longer": "Rechnung RE-2024-00123-4",
+        "number-before": "Rechnung 2-RE-2024-00123",
+        "glued-label": "Rechnungsnr.:RE-2024-00123.",
+    })
+    assert search_ids(backend_module, "RE-2024-00123") == ["glued-label"]
+
+
+def test_search_finds_exact_identifier_behind_many_lossy_matches(backend_module):
+    documents = {f"lossy-{index}": "Rechnung RE-2024-2-00123" for index in range(200)}
+    documents["wanted"] = "Rechnung RE-2024-1-00123"
+    index_test_documents(backend_module, documents)
+    assert search_ids(backend_module, "RE-2024-1-00123") == ["wanted"]
+
+
+def test_similarity_does_not_link_identifier_to_a_longer_identifier(backend_module):
+    ix = index_test_documents(backend_module, {
+        "source": "Rechnung RE-123",
+        "other": "Mahnung RE-123-4",
+    })
+    with ix.searcher() as searcher:
+        selected = backend_module.select_similarity_terms(
+            searcher, ix.schema, "Rechnung RE-123", min_document_frequency=2
+        )
+    assert ("re", "123") not in [key for _, key in selected]
+
+
+def test_similarity_ceiling_counts_only_verified_phrase_matches(backend_module):
+    documents = {"source": "Quelle RE-123", "partner": "Partner RE-123", "unrelated": "Sonstiges"}
+    documents.update({f"lossy-{index}": f"Beleg{index} RE-1-123" for index in range(7)})
+    ix = index_test_documents(backend_module, documents)
+    with ix.searcher() as searcher:
+        assert searcher.doc_count() == 10
+        selected = backend_module.select_similarity_terms(
+            searcher, ix.schema, "Quelle RE-123", min_document_frequency=2
+        )
+    assert ("re", "123") in [key for _, key in selected]
+
+
+def test_search_exact_amount_ranks_before_near_variant_in_shorter_document(backend_module):
+    filler = " ".join(f"wort{index}" for index in range(400))
+    documents = {f"exact-{index}": f"Betrag 123,45 EUR {filler}" for index in range(5)}
+    documents["neighbour"] = "Betrag 123.46"
+    index_test_documents(backend_module, documents)
+    ids = search_ids(backend_module, "123,45")
+    assert set(ids[:5]) == {f"exact-{index}" for index in range(5)}
+    assert ids[5:] == ["neighbour"]
+
+
+def test_search_long_single_number_is_not_found_inside_a_longer_number(backend_module):
+    index_test_documents(backend_module, {
+        "exact": "Rechnung 4711815",
+        "longer": "Nr 4711815-4",
+    })
+    assert search_ids(backend_module, "4711815") == ["exact"]
+
+
+def test_search_long_identifier_with_any_separator_is_checked(backend_module):
+    index_test_documents(backend_module, {
+        "wanted": "Rechnung RE+2024+1+00123",
+        "other": "Rechnung RE+2024+2+00123",
+    })
+    assert search_ids(backend_module, "RE+2024+1+00123") == ["wanted"]
+
+
+def test_similarity_keeps_every_value_behind_the_same_index_tokens(backend_module):
+    ix = index_test_documents(backend_module, {
+        "source": "RE-1-123 RE-2-123",
+        "partner": "Mahnung RE-2-123",
+    })
+    with ix.searcher() as searcher:
+        selected = backend_module.select_similarity_terms(
+            searcher, ix.schema, "RE-1-123 RE-2-123", min_document_frequency=2
+        )
+    assert ("re-1-123 / re-2-123", ("re", "123")) in selected
+
+
+def test_similarity_treats_value_with_dropped_digit_as_number(backend_module):
+    from whoosh.fields import TEXT
+
+    candidates = list(backend_module.iter_similarity_candidates(TEXT().analyzer, "Akte ref-2"))
+    assert candidates == [("akte", "akte"), (("ref",), "ref-2")]
+
+
+def test_split_similarity_segments_keeps_long_run_without_whitespace(backend_module):
+    run = "x" * 3001
+    content = run + " tail"
+    segments = backend_module.split_similarity_segments(content)
+    assert "".join(segments) == content
+    assert any(run in segment for segment in segments)
+
+
+def test_similarity_long_single_number_must_match_exactly(backend_module):
+    ix = index_test_documents(backend_module, {
+        "source": "Termin 03.02.2024",
+        "other": "Termin 03.02.2024-4",
+    })
+    with ix.searcher() as searcher:
+        selected = backend_module.select_similarity_terms(
+            searcher, ix.schema, "Termin 03.02.2024", min_document_frequency=2
+        )
+    keys = [key for _, key in selected]
+    assert "03.02.2024" not in keys
+    assert "termin" in keys
+
+
+def test_similarity_builds_each_value_index_once_per_request(backend_module, monkeypatch):
+    source = " ".join(f"ID{index}-1" for index in range(50))
+    ix = index_test_documents(backend_module, {
+        "source": source,
+        "other": " ".join(f"ID{index}-2" for index in range(50)),
+    })
+    built = []
+    original = backend_module.NumericValueIndex
+
+    class CountingIndex(original):
+        def __init__(self, text, wanted=None):
+            built.append(len(text or ""))
+            super().__init__(text, wanted=wanted)
+
+    monkeypatch.setattr(backend_module, "NumericValueIndex", CountingIndex)
+    with ix.searcher() as searcher:
+        selected = backend_module.select_similarity_terms(
+            searcher, ix.schema, source, min_document_frequency=2
+        )
+
+    assert selected == []
+    assert len(built) == 2
+
+
+@pytest.mark.parametrize("value,text,expected", [
+    ("RE-123", "Nr.:RE-123 offen", True),
+    ("RE-123", "RE-123-4", False),
+    ("RE-123", "2-RE-123", False),
+    ("RE-123", "x" * 70 + "1-RE-123", False),
+    ("re-1-123", "Rechnung RE-1-123.", True),
+    ("re-1-123", "Rechnung RE-2-123", False),
+    ("4711815", "Nr 4711815-4", False),
+    ("4711815", "Nr RE-4711815", True),
+    ("03.02.2024", "am 03.02.2024, ok", True),
+    ("1.234,56", "EUR 1.234,56", True),
+    ("1.234,56", "EUR 11.234,56", False),
+    ("4711815", "m²-4711815", True),
+])
+def test_value_index_agrees_with_regex_matcher(backend_module, value, text, expected):
+    matcher = backend_module.build_exact_value_matcher(value, min_runs=1)
+    index = backend_module.NumericValueIndex(text)
+    assert matcher(text) is expected
+    assert index.contains(backend_module.value_runs(value)) is expected
+
+
+def test_similarity_value_indexes_are_not_rebuilt_for_many_documents(backend_module, monkeypatch):
+    source = " ".join(f"ID{index}-1" for index in range(50))
+    documents = {"source": source}
+    documents.update({
+        f"other-{number}": " ".join(f"ID{index}-2" for index in range(50))
+        for number in range(16)
+    })
+    ix = index_test_documents(backend_module, documents)
+    built = []
+    original = backend_module.NumericValueIndex
+
+    class CountingIndex(original):
+        def __init__(self, text, wanted=None):
+            built.append(1)
+            super().__init__(text, wanted=wanted)
+
+    monkeypatch.setattr(backend_module, "NumericValueIndex", CountingIndex)
+    with ix.searcher() as searcher:
+        backend_module.select_similarity_terms(searcher, ix.schema, source, min_document_frequency=2)
+
+    assert len(built) <= len(documents)
+
+
+def test_similarity_long_number_frequency_counts_only_exact_values(backend_module):
+    documents = {"source": "Kunde 4711815", "partner": "Kunde 4711815", "unrelated": "Sonstiges"}
+    documents.update({f"lossy-{index}": f"Beleg{index} 4711815-4" for index in range(7)})
+    ix = index_test_documents(backend_module, documents)
+    with ix.searcher() as searcher:
+        assert searcher.doc_count() == 10
+        selected = backend_module.select_similarity_terms(
+            searcher, ix.schema, "Kunde 4711815", min_document_frequency=2
+        )
+    assert "4711815" in [key for _, key in selected]
+
+
+def test_search_quoted_long_identifier_with_parentheses_is_checked(backend_module):
+    index_test_documents(backend_module, {
+        "wanted": "Rechnung RE(2024)00123",
+        "longer": "Rechnung RE(2024)00123-4",
+    })
+    assert search_ids(backend_module, '"RE(2024)00123"') == ["wanted"]
+
+
+def test_search_amount_finds_variant_in_the_same_notation(backend_module):
+    index_test_documents(backend_module, {
+        "exact": "Betrag 123,45 EUR",
+        "variant": "Betrag 123,46 EUR",
+        "scattered": "Haus 123 und 46",
+    })
+    assert search_ids(backend_module, "123,45") == ["exact", "variant"]
+
+
+def test_split_similarity_segments_never_cuts_a_token(backend_module):
+    content = "ab " * 999 + "4711815 " + "cd " * 1500
+    segments = backend_module.split_similarity_segments(content)
+    assert "".join(segments) == content
+    assert any("4711815" in segment for segment in segments)
+
+
+def test_split_similarity_segments_respects_segment_limit(backend_module):
+    content = "".join("x" * 1599 + "\n" for _ in range(60))
+    segments = backend_module.split_similarity_segments(content, 3000, max_segments=32)
+    assert len(segments) <= 32
+    assert "".join(segments) == content
+
+
 def test_cloud_sync_indexes_updates_and_removes_cloud_documents(backend_module, tmp_path):
     cloud_root = tmp_path / "drive"
     cloud_pdf = cloud_root / "one" / "test.pdf"
@@ -2363,3 +3029,354 @@ def test_mail_token_comparison_rejects_missing_and_wrong_values(backend_module):
     assert backend_module.mail_token_matches("wrong") is False
     assert backend_module.mail_token_matches(None) is False
     assert backend_module.mail_token_matches("") is False
+
+
+def test_exact_value_matcher_finds_occurrence_overlapping_a_rejected_one(backend_module):
+    value = "a-a-1-a-a"
+    # The first occurrence follows `2`; its last `a` starts the valid second one.
+    text = "2-a-a-1-a-a-a-1-a-a"
+    assert backend_module.build_exact_value_matcher(value, min_runs=1)(text) is True
+    assert backend_module.NumericValueIndex(text).contains(backend_module.value_runs(value)) is True
+
+
+def test_value_index_finds_values_with_shared_runs(backend_module):
+    text = " ".join(f"RE-2024-{index:05d}" for index in range(2000))
+    wanted = {("re", "2024", "01999"), ("re", "2024", "99999")}
+    index = backend_module.NumericValueIndex(text, wanted=wanted)
+    assert index.contains(["re", "2024", "01999"]) is True
+    assert index.contains(["re", "2024", "99999"]) is False
+    assert index.entry_count == 1
+
+
+def test_similarity_reads_each_document_once_even_beyond_budget(backend_module, monkeypatch):
+    source = " ".join(f"ID{index}-1" for index in range(50))
+    documents = {"source": source}
+    documents.update({
+        f"other-{number}": " ".join(f"ID{index}-1" for index in range(50))
+        for number in range(3)
+    })
+    ix = index_test_documents(backend_module, documents)
+    monkeypatch.setattr(backend_module, "SIMILARITY_MAX_SCANNED_CHARS", len(source) * 2)
+    with ix.searcher() as searcher:
+        reads = []
+        original = searcher.stored_fields
+
+        def counting_stored_fields(docnum):
+            reads.append(docnum)
+            return original(docnum)
+
+        monkeypatch.setattr(searcher, "stored_fields", counting_stored_fields)
+        backend_module.select_similarity_terms(searcher, ix.schema, source, min_document_frequency=2)
+
+    assert len(reads) == len(set(reads))
+    assert len(reads) <= 2
+
+
+def test_similarity_with_shared_invoice_prefix_scales_linearly(backend_module):
+    import time
+
+    numbers = [f"RE-2024-{index:05d}" for index in range(1000)]
+    register = "Register " + " ".join(numbers)
+    ix = index_test_documents(backend_module, {"source": register, "copy": register})
+    with ix.searcher() as searcher:
+        started = time.perf_counter()
+        selected = backend_module.select_similarity_terms(
+            searcher, ix.schema, register, min_document_frequency=2
+        )
+        elapsed = time.perf_counter() - started
+    assert any(isinstance(key, tuple) for _, key in selected)
+    assert elapsed < 2.0
+
+
+def test_superscript_digit_is_not_treated_as_value(backend_module):
+    ix = index_test_documents(backend_module, {"doc": "Fläche m²-kWh"})
+    candidates = list(backend_module.iter_similarity_candidates(ix.schema["content"].analyzer, "Fläche m²-kWh"))
+    assert all(not isinstance(key, tuple) for key, _ in candidates)
+    assert backend_module.is_numeric_similarity_term("m²") is False
+    assert backend_module.is_long_number("1²²²²²²²") is False
+
+
+def test_similarity_results_need_the_exact_long_number(backend_module):
+    ix = index_test_documents(backend_module, {
+        "source": "Rechnung RE-2024-1-00123",
+        "partner": "Mahnung RE-2024-1-00123",
+        "other": "Gutschrift RE-2024-2-00123",
+    })
+    terms, results = backend_module.find_similar_documents(ix, "Rechnung RE-2024-1-00123", exclude_id="source")
+    assert "re-2024-1-00123" in terms
+    assert [result["id"] for result in results] == ["partner"]
+
+
+@pytest.mark.parametrize("query", [
+    "RE-2024-1-00123",
+    "(RE-2024-1-00123)",
+    "content:RE-2024-1-00123",
+    "(content:\"RE-2024-1-00123\")",
+])
+def test_search_long_number_is_exact_in_groups_and_fields(backend_module, query):
+    index_test_documents(backend_module, {
+        "exact": "Rechnung RE-2024-1-00123",
+        "other": "Rechnung RE-2024-2-00123",
+    })
+    assert search_ids(backend_module, query) == ["exact"]
+
+
+def test_value_index_with_one_very_long_wanted_value_is_linear(backend_module):
+    import time
+
+    runs = ["segment"] * 1000
+    runs[500] = "2024"
+    chunk = "-".join(runs)
+    started = time.perf_counter()
+    for _ in range(10):
+        index = backend_module.NumericValueIndex(chunk, wanted={tuple(runs), ("segment", "2024")})
+    assert time.perf_counter() - started < 0.5
+    assert index.contains(["segment", "2024"]) is True
+    assert index.contains(runs) is False  # Longer than VALUE_INDEX_MAX_RUNS.
+
+
+def test_similarity_read_budget_counts_every_fetched_document(backend_module, monkeypatch):
+    source = "Kunde 4711815"
+    documents = {"source": source}
+    documents.update({f"big-{index}": "Kunde 4711815 " + "x" * 5000 for index in range(20)})
+    ix = index_test_documents(backend_module, documents)
+    monkeypatch.setattr(backend_module, "SIMILARITY_MAX_SCANNED_CHARS", 6000)
+    with ix.searcher() as searcher:
+        read_chars = []
+        original = searcher.stored_fields
+
+        def counting_stored_fields(docnum):
+            fields = original(docnum)
+            read_chars.append(len(fields.get("content") or ""))
+            return fields
+
+        monkeypatch.setattr(searcher, "stored_fields", counting_stored_fields)
+        backend_module.select_similarity_terms(searcher, ix.schema, source, min_document_frequency=2)
+
+    assert sum(read_chars) <= 6000 + 5100
+
+
+def test_similarity_counts_exact_long_number_in_title(backend_module):
+    ix = index_test_documents(backend_module, {
+        "source": "Rechnung RE-2024-1-00123",
+        "partner": "Mahnung RE-2024-1-00123",
+        "titled": "Gutschrift",
+    })
+    writer = ix.writer()
+    writer.update_document(id="titled", title="RE-2024-1-00123 credit-note.pdf", path="/tmp/titled.pdf", content="Gutschrift", years="2024")
+    writer.commit()
+    _, results = backend_module.find_similar_documents(ix, "Rechnung RE-2024-1-00123", exclude_id="source")
+    assert sorted(result["id"] for result in results) == ["partner", "titled"]
+
+
+@pytest.mark.parametrize("query", [
+    "Rechnung RE-2024-1-00123",
+    "RE-2024-1-00123^2",
+    "Rechnung AND (RE-2024-1-00123)",
+    "\"RE-2024-1-00123\" Rechnung",
+    "title:RE-2024-1-00123 OR content:RE-2024-1-00123",
+    "\"Rechnung RE-2024-1-00123\"",
+    "RE-2024-1-00123~",
+])
+def test_search_long_number_is_exact_inside_query_syntax(backend_module, query):
+    index_test_documents(backend_module, {
+        "exact": "Rechnung RE-2024-1-00123",
+        "other": "Rechnung RE-2024-2-00123",
+    })
+    assert search_ids(backend_module, query) == ["exact"]
+
+
+def test_search_excluding_long_number_excludes_only_exact(backend_module):
+    index_test_documents(backend_module, {
+        "exact": "Rechnung RE-2024-1-00123",
+        "other": "Rechnung RE-2024-2-00123",
+    })
+    assert search_ids(backend_module, "Rechnung NOT RE-2024-1-00123") == ["other"]
+
+
+def test_search_field_scoped_amount_variants_stay_in_field(backend_module):
+    index_test_documents(backend_module, {"amount": "Betrag 123,46 EUR"})
+    assert search_ids(backend_module, "title:123,45") == []
+    assert search_ids(backend_module, "content:123,45") == ["amount"]
+
+
+def test_value_indexes_share_one_wanted_lookup(backend_module):
+    wanted = backend_module.WantedValues({("re", "1"), ("x", "2")})
+    first = backend_module.NumericValueIndex("re-1", wanted=wanted)
+    second = backend_module.NumericValueIndex("x-2", wanted=wanted)
+    assert first._wanted is second._wanted is wanted.values
+    assert first.contains(["re", "1"]) and second.contains(["x", "2"])
+
+
+def test_search_quoted_phrase_checks_the_number_at_the_phrase(backend_module):
+    index_test_documents(backend_module, {
+        "exact": "Rechnung:\n RE-2024-1-00123 offen",
+        "elsewhere": "Rechnung RE-2024-2-00123. Gutschrift zu RE-2024-1-00123.",
+    })
+    assert search_ids(backend_module, '"Rechnung RE-2024-1-00123"') == ["exact"]
+
+
+def test_exact_value_matcher_with_phrase(backend_module):
+    contains = backend_module.build_exact_value_matcher("Rechnung RE-2024-1-00123", min_runs=1)
+    assert contains("Die Rechnung - RE-2024-1-00123 ist offen") is True
+    assert contains("Rechnung RE-2024-1-00123-4") is False
+    assert contains("Rechnung RE-2024-2-00123 und RE-2024-1-00123") is False
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("2024-12-11-Rechnung 1234567 - Telekom.pdf", True),
+    ("Rechnung:1234567", True),
+    ("Rechnung 1234567-4", False),
+    ("Rechnung 9-1234567", False),
+])
+def test_exact_value_matcher_phrase_boundaries(backend_module, text, expected):
+    contains = backend_module.build_exact_value_matcher("Rechnung 1234567", min_runs=1)
+    assert contains(text) is expected
+
+
+def test_search_quoted_phrase_finds_label_with_colon_and_date_prefix(backend_module):
+    index_test_documents(backend_module, {
+        "colon": "Rechnung:1234567",
+        "dated": "2024-12-11-Rechnung 1234567 - Telekom",
+        "other": "Rechnung 1234567-4",
+    })
+    assert sorted(search_ids(backend_module, '"Rechnung 1234567"')) == ["colon", "dated"]
+
+
+@pytest.mark.parametrize("query", ["1234567", "\"Rechnung 1234567\"", "RE-2024-1-00123"])
+def test_search_long_number_followed_by_file_extension(backend_module, query):
+    ix = index_test_documents(backend_module, {"other": "Rechnung 1234567-4 RE-2024-2-00123.pdf"})
+    writer = ix.writer()
+    writer.update_document(id="titled", title="Rechnung 1234567.pdf RE-2024-1-00123.pdf",
+                           path="/tmp/titled.pdf", content="Telekom", years="2024")
+    writer.commit()
+    assert search_ids(backend_module, query) == ["titled"]
+
+
+def test_search_quoted_phrase_with_slop_keeps_exact_number(backend_module):
+    ix = index_test_documents(backend_module, {
+        "gap": "Rechnung Nummer 1234567",
+        "other": "Rechnung Nummer 1234567-4. Gutschrift zu 1234567.",
+    })
+    writer = ix.writer()
+    writer.update_document(id="titled", title="Rechnung 1234567.pdf", path="/tmp/titled.pdf",
+                           content="Telekom", years="2024")
+    writer.commit()
+    assert sorted(search_ids(backend_module, '"Rechnung 1234567"~3')) == ["gap", "titled"]
+
+
+@pytest.mark.parametrize("query", [
+    "4711815 OR 4711816",
+    "rechnung OR 4711815",
+    "telekom OR RE-2024-1-00123",
+    "telekom OR \"Rechnung 4711815\"",
+    "rechnung OR (4711815)",
+    "content:(rechnung 4711815)",
+    "rechnung (content:4711815 telekom)",
+])
+def test_search_long_number_in_later_or_operand_and_nested_groups(backend_module, query):
+    index_test_documents(backend_module, {
+        "exact": "Rechnung 4711815 RE-2024-1-00123 Telekom",
+        "other": "Rechnung 4711815-4 RE-2024-2-00123 Telekom",
+    })
+    response = backend_module.app.test_client().get(
+        "/search", query_string={"index_name": "test_index", "q": query}, headers=BYPASS_HEADERS
+    )
+    assert response.status_code == 200
+    ids = [result["id"] for result in response.json]
+    assert "exact" in ids
+    if " OR " not in query:
+        assert ids == ["exact"]
+
+
+@pytest.mark.parametrize("query", ["rechnung 1-2-3-4-5-6-7", "\"1-2-3-4-5-6-7\" rechnung"])
+def test_search_with_unindexable_long_number_does_not_fail(backend_module, query):
+    index_test_documents(backend_module, {"doc": "Rechnung"})
+    response = backend_module.app.test_client().get(
+        "/search", query_string={"index_name": "test_index", "q": query}, headers=BYPASS_HEADERS
+    )
+    assert response.status_code == 200
+
+
+def test_fuzzy_search_stops_at_time_limit_and_keeps_results(backend_module, monkeypatch):
+    index_test_documents(backend_module, {"exact": "Betrag 123,45", "variant": "Betrag 123,46"})
+    monkeypatch.setattr(backend_module, "FUZZY_SEARCH_TIME_LIMIT_SECONDS", 0.0)
+    response = backend_module.app.test_client().get(
+        "/search", query_string={"index_name": "test_index", "q": "123,45"}, headers=BYPASS_HEADERS
+    )
+    assert response.status_code == 200
+    assert response.json[0]["id"] == "exact"
+
+
+def test_fuzzy_search_time_limit_keeps_hits_found_so_far(backend_module, monkeypatch):
+    index_test_documents(backend_module, {"variant": "Betrag 123,46", "exact": "Betrag 123,45"})
+    original = backend_module.TimeLimitCollector
+
+    class TimesOutAfterFirstHit(original):
+        def collect_matches(self):
+            for sub_docnum in self.child.matches():
+                self.child.collect(sub_docnum)
+                raise backend_module.TimeLimit
+
+    monkeypatch.setattr(backend_module, "TimeLimitCollector", TimesOutAfterFirstHit)
+    assert search_ids(backend_module, "123,45") == ["exact", "variant"]
+
+
+@pytest.mark.parametrize("text", ["Kunde RE 2024 00123", "Kunde RE - 2024 - 00123"])
+def test_search_long_value_with_ocr_spacing(backend_module, text):
+    index_test_documents(backend_module, {"spaced": text, "other": "Kunde RE 2024 2 00123"})
+    assert search_ids(backend_module, "RE-2024-00123") == ["spaced"]
+    assert search_ids(backend_module, "Kunde RE-2024-00123") == ["spaced"]
+
+
+def test_similarity_verifies_small_documents_first(backend_module, monkeypatch):
+    big = "Kunde RE-2024-1-00123 " + " ".join(f"wort{index}" for index in range(5000))
+    documents = {"source": "Kunde RE-2024-1-00123", "big": big}
+    documents.update({f"small-{index}": "Kunde RE-2024-1-00123" for index in range(3)})
+    ix = index_test_documents(backend_module, documents)
+    with ix.searcher() as searcher:
+        read = []
+        original = searcher.stored_fields
+
+        def counting_stored_fields(docnum):
+            fields = original(docnum)
+            read.append(fields["id"])
+            return fields
+
+        monkeypatch.setattr(searcher, "stored_fields", counting_stored_fields)
+        backend_module.select_similarity_terms(
+            searcher, ix.schema, "Kunde RE-2024-1-00123", min_document_frequency=2
+        )
+    assert read[-1] == "big"
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("12.345,67", True),
+    ("1.234.567,89", True),
+    ("1,234,567.89", True),
+    ("12345,67", True),
+    ("-12.345,67 €", True),
+    ("01.02.2024", False),
+    ("4711815", False),
+    ("RE-2024-1-00123", False),
+])
+def test_is_amount(backend_module, value, expected):
+    assert backend_module.is_amount(value) is expected
+    assert backend_module.is_long_number(value) is (not expected)
+
+
+@pytest.mark.parametrize("query", ["12.345,67", "content:12.345,67", "\"12.345,67\""])
+def test_search_large_amount_also_finds_near_variants(backend_module, query):
+    index_test_documents(backend_module, {
+        "exact": "Betrag 12.345,67 EUR",
+        "variant": "Betrag 12.345,68 EUR",
+    })
+    assert search_ids(backend_module, query) == ["exact", "variant"]
+
+
+def test_search_long_number_in_query_still_disables_variants(backend_module):
+    index_test_documents(backend_module, {
+        "exact": "Kunde 4711815",
+        "variant": "Kunde 4711816",
+    })
+    assert search_ids(backend_module, "Kunde 4711815") == ["exact"]

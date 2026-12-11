@@ -3,8 +3,12 @@ from flask import Flask, request, jsonify, send_file, Response, send_from_direct
 from whoosh import index
 from whoosh.fields import Schema, TEXT, ID
 from whoosh.query import Every
-from whoosh.query import Or, FuzzyTerm, Term
-from whoosh.qparser import MultifieldParser
+from whoosh.query import And, ConstantScoreQuery, Or, FuzzyTerm, NullQuery, Phrase, Prefix, Sequence, Term
+from whoosh.query.wrappers import WrappingQuery
+from whoosh.matching.wrappers import FilterMatcher
+from whoosh.qparser import QueryParser
+from whoosh.collectors import TimeLimit, TimeLimitCollector
+from whoosh.qparser.plugins import MultifieldPlugin, PhrasePlugin
 from whoosh.analysis import StemmingAnalyzer
 from PyPDF2 import PdfReader, PdfWriter
 from pdf2image import convert_from_path
@@ -39,7 +43,9 @@ from markupsafe import escape
 import requests
 import threading
 import math
-from collections import Counter
+from collections import Counter, OrderedDict, defaultdict
+import heapq
+from itertools import islice
 from task_queue import TaskQueueManager
 from job_coordinator import NodeRedJobCoordinator
 from request_identity import (
@@ -8297,36 +8303,75 @@ SIMILARITY_GENERIC_DOCUMENT_TERMS = {
 }
 
 
+SIMILARITY_SEGMENT_CHARS = 3000
+SIMILARITY_BASE_TERMS = 24
+SIMILARITY_TERMS_PER_EXTRA_SEGMENT = 8
+SIMILARITY_MAX_TERMS = 64
+SIMILARITY_MAX_NUMERIC_SHARE = 1 / 3
+# Each segment gets at least two slots in the query, so very long PDFs use longer
+# segments instead of leaving their last pages without any term.
+SIMILARITY_MAX_SEGMENTS = SIMILARITY_MAX_TERMS // 2
+
+
 def is_similarity_noise_term(term):
+    """
+    Only drop terms that carry no signal at all. Numbers, dates, amounts and
+    identifiers such as invoice numbers stay: if another document contains the
+    same invoice number or date, that is a strong hint that both belong together.
+    This filter only affects the similarity query, never the normal search index.
+    """
     if not term or len(term) < 3:
         return True
     if term in SIMILARITY_STOP_WORDS:
         return True
-    if term.isdigit():
+    if not any(char.isalnum() for char in term):
         return True
-    if re.fullmatch(r"\d+[.,]\d+", term):
-        return True
-    if re.fullmatch(r"\d{1,2}[./-]\d{1,2}[./-]\d{2,4}", term):
-        return True
-
-    digit_count = sum(char.isdigit() for char in term)
-    letter_count = sum(char.isalpha() for char in term)
-    if digit_count and not letter_count:
-        return True
-    if digit_count >= 6 and digit_count / len(term) > 0.5:
-        return True
-
     return False
 
 
-def get_similarity_source_text(content):
+def find_similarity_segment_end(content, position, end):
+    """Cut at a line break, else at other whitespace, so no token is split in two."""
+    line_break = content.rfind("\n", position + (end - position) // 2, end)
+    if line_break != -1:
+        return line_break + 1
+    for index in range(end - 1, position, -1):
+        if content[index].isspace():
+            return index + 1
+    # No whitespace in the window: extend to the end of this run instead of cutting it.
+    next_space = re.compile(r"\s").search(content, end)
+    return next_space.end() if next_space else len(content)
+
+
+def split_similarity_segments(content, segment_chars=SIMILARITY_SEGMENT_CHARS, max_segments=None):
     """
-    Prefer stable document regions. In invoices, sender/header/footer text is usually
-    more useful for similarity than middle-page line items or one-off totals.
+    Split the whole text into segments of roughly `segment_chars` characters,
+    preferably at line breaks and never inside a token. A PDF that bundles several
+    invoices then contributes terms from every invoice, not only from its first and
+    last pages. With `max_segments`, neighbouring segments are merged so that the
+    limit holds even when line breaks make the segments shorter than intended.
     """
-    if len(content) <= 4500:
-        return content
-    return f"{content[:3000]}\n{content[-1500:]}"
+    content = content or ""
+    if len(content) <= segment_chars:
+        return [content] if content.strip() else []
+
+    segments = []
+    position = 0
+    while position < len(content):
+        end = min(position + segment_chars, len(content))
+        if end < len(content):
+            end = find_similarity_segment_end(content, position, end)
+        segment = content[position:end]
+        if segment.strip():
+            segments.append(segment)
+        position = end
+
+    if max_segments and len(segments) > max_segments:
+        group_size = math.ceil(len(segments) / max_segments)
+        segments = [
+            "".join(segments[index:index + group_size])
+            for index in range(0, len(segments), group_size)
+        ]
+    return segments
 
 
 def get_document_frequency(searcher, field_name, term):
@@ -8336,33 +8381,530 @@ def get_document_frequency(searcher, field_name, term):
         return searcher.reader().doc_frequency(field_name, term)
 
 
-def select_similarity_terms(searcher, schema, content, max_terms=24):
+# Upper bound of stored texts checked to verify one similarity candidate (Pi).
+SIMILARITY_MAX_VERIFIED_DOCUMENTS = 100
+# Per similarity request: at most this many characters of stored text are read
+# into value indexes, and the cached indexes hold at most this many entries.
+# Documents beyond the read budget count as "value not found". Matches are read
+# smallest document first, so large bundled PDFs are read only when needed.
+SIMILARITY_MAX_SCANNED_CHARS = 4_000_000
+SIMILARITY_MAX_CACHED_VALUE_ENTRIES = 200_000
+# Per similarity request: at most this many values are verified; later value
+# candidates are skipped, plain words are still used.
+SIMILARITY_MAX_CHECKED_VALUES = 4 * SIMILARITY_MAX_TERMS
+
+
+def build_exact_value_matcher(value, min_runs=2, max_words_between=0, allow_spaces_in_value=False):
+    """
+    Return a function that tells whether a text contains the value `value` (such
+    as `re-2024-00123` or `1.234,56`) as a whole: the same word runs, separated
+    only by punctuation, and not continued by another number on either side, so
+    `RE-123` is not found in `RE-123-4` or `2-RE-123`. Words next to it are fine
+    (`Nr.:RE-123`). Returns None if the value has fewer than `min_runs` word runs.
+
+    A value with whitespace (a quoted phrase such as `Rechnung RE-123`) must
+    appear as a whole: its words in order, separated by whitespace or punctuation
+    (`Rechnung:RE-123` matches too). The "no number before/after" rule applies at
+    the ends of the phrase only where the phrase itself starts or ends with a
+    number, so `2024-12-11-Rechnung RE-123` matches `Rechnung RE-123`.
+    `max_words_between` allows that many other words between the phrase words
+    (for proximity searches such as `"Rechnung RE-123"~3`).
+    `allow_spaces_in_value` also accepts whitespace between the parts of a value
+    (`RE 2024 00123` or the OCR spacing `RE - 2024 - 00123` for `RE-2024-00123`).
+    """
+    chunk_runs = [runs for runs in (re.findall(r"\w+", chunk) for chunk in (value or "").split()) if runs]
+    if not chunk_runs or sum(len(runs) for runs in chunk_runs) < min_runs:
+        return None
+    separator = r"[^\w]+"
+    if max_words_between:
+        separator = rf"[^\w]+(?:\w+[^\w]+){{0,{int(max_words_between)}}}"
+    part_separator = r"[^\w]+" if allow_spaces_in_value else r"[^\w\s]+"
+    body = separator.join(
+        part_separator.join(re.escape(run) for run in runs) for runs in chunk_runs
+    )
+    check_start = any(VALUE_DIGIT_PATTERN.search(run) for run in chunk_runs[0])
+    check_end = any(VALUE_DIGIT_PATTERN.search(run) for run in chunk_runs[-1])
+    end_guard = r"(?!\w|[^\w\s]+\w*\d)" if check_end else r"(?!\w)"
+    pattern = re.compile(rf"(?<!\w){body}{end_guard}", re.IGNORECASE)
+
+    def is_word_char(char):
+        return char.isalnum() or char == "_"
+
+    def preceded_by_number(text, start):
+        # Skip punctuation directly before the match, then look at the whole word
+        # before it. `(?<!\w)` already excludes a word char right at the start.
+        index = start
+        while index > 0 and not is_word_char(text[index - 1]) and not text[index - 1].isspace():
+            index -= 1
+        if index == start:
+            return False
+        while index > 0 and is_word_char(text[index - 1]):
+            index -= 1
+            if VALUE_DIGIT_PATTERN.match(text, index):
+                return True
+        return False
+
+    def contains(text):
+        text = text or ""
+        # Search again one character after each rejected start instead of using
+        # finditer, which would skip an occurrence overlapping a rejected one.
+        match = pattern.search(text)
+        while match:
+            if not check_start or not preceded_by_number(text, match.start()):
+                return True
+            match = pattern.search(text, match.start() + 1)
+        return False
+
+    return contains
+
+
+VALUE_DIGIT_PATTERN = re.compile(r"\d")
+# Whitespace-delimited chunks that contain a digit, found in one C-level scan. The
+# lookbehind anchors every match at a chunk start, which keeps the scan linear.
+VALUE_DIGIT_CHUNK_PATTERN = re.compile(r"(?<!\S)[^\s\d]*\d\S*")
+VALUE_RUN_PATTERN = re.compile(r"\w+")
+
+
+def value_runs(value):
+    return [run.lower() for run in VALUE_RUN_PATTERN.findall(value or "")]
+
+
+# Values longer than this many word runs are not looked up in value indexes.
+VALUE_INDEX_MAX_RUNS = 16
+
+
+class WantedValues:
+    """
+    The values a request looks for, built once and shared by the value indexes of
+    all documents. A chunk position is only tried with the lengths of the wanted
+    values that start with the run found there.
+    """
+
+    def __init__(self, values):
+        self.values = frozenset(
+            tuple(runs) for runs in values if 0 < len(runs) <= VALUE_INDEX_MAX_RUNS
+        )
+        lengths_by_first_run = defaultdict(set)
+        for runs in self.values:
+            lengths_by_first_run[runs[0]].add(len(runs))
+        self.lengths_by_first_run = {
+            run: sorted(lengths) for run, lengths in lengths_by_first_run.items()
+        }
+
+
+class NumericValueIndex:
+    """
+    The values found in one stored text, for the same question as
+    `build_exact_value_matcher`: same word runs, only punctuation between them,
+    and no number directly before or after. The text is read once; afterwards
+    every candidate is a set lookup, so similarity checks neither rescan large
+    PDFs per candidate nor slow down when many values share a run such as `2024`.
+
+    Every whitespace-delimited chunk with a digit is split into word runs, and
+    each span of runs that starts and ends at a valid boundary is recorded. With
+    `wanted` (a set of run tuples), only those values are kept, which keeps the
+    index tiny; without it, every span of up to VALUE_INDEX_MAX_RUNS runs is kept.
+    """
+
+    def __init__(self, text, wanted=None):
+        if wanted is not None and not isinstance(wanted, WantedValues):
+            wanted = WantedValues(wanted)
+        self._wanted = wanted.values if wanted is not None else None
+        self._lengths_by_first_run = wanted.lengths_by_first_run if wanted is not None else None
+        self._values = set()
+        if self._wanted is None or self._wanted:
+            for chunk_match in VALUE_DIGIT_CHUNK_PATTERN.finditer(text or ""):
+                self._add_chunk(value_runs(chunk_match.group()))
+        self.entry_count = len(self._values)
+
+    def _add_chunk(self, runs):
+        count = len(runs)
+        has_digit = None
+        for start in range(count):
+            if self._wanted is None:
+                lengths = range(1, VALUE_INDEX_MAX_RUNS + 1)
+            else:
+                lengths = self._lengths_by_first_run.get(runs[start])
+                if not lengths:
+                    continue
+            if has_digit is None:
+                has_digit = [bool(VALUE_DIGIT_PATTERN.search(run)) for run in runs]
+            if start > 0 and has_digit[start - 1]:
+                continue
+            for length in lengths:
+                end = start + length
+                if end > count:
+                    break
+                if end < count and has_digit[end]:
+                    continue
+                if not any(has_digit[start:end]):
+                    continue
+                value = tuple(runs[start:end])
+                if self._wanted is None or value in self._wanted:
+                    self._values.add(value)
+
+    def contains(self, runs):
+        return bool(runs) and tuple(runs) in self._values
+
+
+def iter_similarity_candidates(analyzer, segment):
+    """
+    Yield (key, label) for every usable occurrence in `segment`.
+
+    The index tokenizer splits values such as `123,45`, `1.234,56` or
+    `RE-2024-00123` into several tokens. Tokens that touch each other without
+    whitespace and contain a digit are therefore kept together as one compound
+    (key is a tuple of tokens, queried as a phrase), so an amount only matches the
+    same amount and not two unrelated numbers somewhere in a document.
+    Everything else yields single terms (key is a string).
+
+    The index drops one-character tokens, so `RE-1-123` and `RE-2-123` both become
+    `re 123`, and `12,5` becomes `12`. For such a lossy value the key holds only the
+    kept tokens, while the label is the full original value; `select_similarity_terms`
+    checks every match against the stored text with that label.
+    """
+    group = []
+    segment_length = len(segment)
+
+    def lossy_label():
+        # Compare the letters and digits of the whitespace-delimited chunk with the
+        # tokens that the index kept from it. Returns the chunk without outer
+        # punctuation if something was dropped, else None.
+        if (
+            len(group) == 1
+            and (group[0][1] == 0 or segment[group[0][1] - 1].isspace())
+            and (group[0][2] == segment_length or segment[group[0][2]].isspace())
+        ):
+            return None  # Plain word between whitespace: nothing can be missing.
+        chunk_start = group[0][1]
+        while chunk_start > 0 and not segment[chunk_start - 1].isspace():
+            chunk_start -= 1
+        chunk_end = group[-1][2]
+        while chunk_end < segment_length and not segment[chunk_end].isspace():
+            chunk_end += 1
+        chunk = segment[chunk_start:chunk_end].lower()
+        chunk_chars = "".join(char for char in chunk if char.isalnum())
+        token_chars = "".join(char for text, _, _ in group for char in text if char.isalnum())
+        if chunk_chars == token_chars:
+            return None
+        return re.sub(r"^[^\w]+|[^\w]+$", "", chunk)
+
+    def flush():
+        if not group:
+            return
+        texts = [text for text, _, _ in group]
+        has_digit = any(VALUE_DIGIT_PATTERN.search(text) for text in texts)
+        # The digit may be the part the index dropped (`ref-2` keeps only `ref`).
+        label = lossy_label()
+        if label and VALUE_DIGIT_PATTERN.search(label):
+            yield tuple(texts), label
+        elif has_digit and len(texts) > 1:
+            yield tuple(texts), segment[group[0][1]:group[-1][2]].lower()
+        else:
+            for text in texts:
+                if not is_similarity_noise_term(text):
+                    yield text, text
+        group.clear()
+
+    # Whoosh reuses one Token object, so copy the values right away.
+    for token in analyzer(segment, chars=True):
+        text, start_char, end_char = token.text.lower(), token.startchar, token.endchar
+        if group:
+            gap = segment[group[-1][2]:start_char]
+            if any(char.isspace() for char in gap):
+                yield from flush()
+        group.append((text, start_char, end_char))
+    yield from flush()
+
+
+def is_numeric_similarity_term(key):
+    if isinstance(key, tuple):
+        return True
+    return bool(VALUE_DIGIT_PATTERN.search(key))
+
+
+def build_similarity_field_query(field_name, key):
+    if isinstance(key, tuple):
+        if len(key) == 1:
+            return Term(field_name, key[0])
+        return Phrase(field_name, list(key))
+    return Term(field_name, key)
+
+
+def select_similarity_terms(
+    searcher, schema, content, max_terms=None, min_document_frequency=1, exact_hits=None
+):
+    """
+    Pick the terms for the similarity query. Returns a list of (label, key) pairs;
+    a key is a single index term or a tuple of terms that must appear as a phrase.
+
+    The whole text is used. Each segment ranks its own candidates (frequency in the
+    segment times inverse document frequency in the index), and the segments then
+    take turns adding their best remaining candidate. That way no single part of a
+    bundled PDF can crowd out the others. Numbers, amounts, dates and identifiers
+    take at most a third of the slots so that sender and topic words stay in.
+
+    `min_document_frequency` skips candidates that cannot match any other document:
+    1 for an uploaded file (must exist in the index), 2 for an indexed document
+    (must exist in at least one document besides the source itself).
+
+    `exact_hits`, if given, is filled with {key: [document ids]} for selected long
+    numbers: the index query alone would also match `RE-2024-2-00123` for
+    `RE-2024-1-00123`, so the caller limits those terms to these documents.
+    """
     analyzer = schema["content"].analyzer
-    source_text = get_similarity_source_text(content or "")
-    terms = [
-        token.text.lower()
-        for token in analyzer(source_text)
-        if not is_similarity_noise_term(token.text.lower())
-    ]
-    term_counts = Counter(terms)
-    if not term_counts:
+    content = content or ""
+    segment_chars = max(SIMILARITY_SEGMENT_CHARS, math.ceil(len(content) / SIMILARITY_MAX_SEGMENTS))
+    segments = split_similarity_segments(content, segment_chars, max_segments=SIMILARITY_MAX_SEGMENTS)
+    if not segments:
         return []
 
+    if max_terms is None:
+        max_terms = min(
+            SIMILARITY_BASE_TERMS + SIMILARITY_TERMS_PER_EXTRA_SEGMENT * (len(segments) - 1),
+            SIMILARITY_MAX_TERMS,
+        )
+    max_numeric_terms = max(1, int(max_terms * SIMILARITY_MAX_NUMERIC_SHARE))
+
     doc_count = max(searcher.doc_count(), 1)
-    scored_terms = []
-    for term, frequency in term_counts.items():
-        document_frequency = get_document_frequency(searcher, "content", term)
-        if document_frequency and document_frequency / doc_count > 0.85:
-            continue
+    # Terms in almost every document carry no signal. In very small indexes this
+    # ceiling would drop every shared term, so it only applies from 10 documents.
+    max_document_frequency = 0.85 * doc_count if doc_count >= 10 else doc_count
 
-        idf = math.log((doc_count + 1) / (document_frequency + 1)) + 1
-        score = math.log(frequency + 1) * idf
-        if term in SIMILARITY_GENERIC_DOCUMENT_TERMS:
-            score *= 0.25
-        scored_terms.append((score, frequency, term))
+    # Term statistics still count deleted documents and say nothing about phrase
+    # adjacency, so they are only an upper bound of the live document frequency.
+    # Ranking uses that estimate; `is_usable` checks the exact value on selection.
+    reader = searcher.reader()
+    statistics_are_exact = not reader.has_deletions()
+    # IDF must use the same population as the statistics, which include deleted
+    # documents; with the live count it could turn negative.
+    statistics_doc_count = max(searcher.doc_count_all(), 1)
 
-    scored_terms.sort(reverse=True)
-    return [term for _, _, term in scored_terms[:max_terms]]
+    def idf_for(document_frequency):
+        return math.log((statistics_doc_count + 1) / (document_frequency + 1)) + 1
+
+    document_frequency_cache = {}
+
+    def document_frequency(term):
+        if term not in document_frequency_cache:
+            document_frequency_cache[term] = get_document_frequency(searcher, "content", term)
+        return document_frequency_cache[term]
+
+    def estimated_frequency(key):
+        if isinstance(key, tuple):
+            return min(document_frequency(part) for part in key)
+        return document_frequency(key)
+
+    def needs_value_check(key):
+        # Compounds may be lossy in the index; long numbers must match exactly
+        # (`03.02.2024` is not `03.02.2024-4`). Short single numbers stay loose.
+        return isinstance(key, tuple) or is_long_number(key)
+
+    idf_cache = {}
+
+    def estimated_idf(key):
+        if key not in idf_cache:
+            estimate = estimated_frequency(key)
+            if estimate < min_document_frequency:
+                # The estimate is an upper bound, so the exact value is too low as well.
+                idf_cache[key] = None
+            elif (
+                statistics_are_exact
+                and not needs_value_check(key)
+                and estimate > max_document_frequency
+            ):
+                # Exact for plain terms. Values are counted after verification,
+                # because lossy tokens (`4711815-4`) inflate the statistics.
+                idf_cache[key] = None
+            else:
+                idf_cache[key] = idf_for(estimate)
+        return idf_cache[key]
+
+    # Every document is read at most once per request: the per-document index only
+    # keeps chunks with a run that some candidate value is looked up by, so it
+    # stays small. The read budget bounds the work for very large result sets.
+    # Documents beyond a budget are remembered as skipped (None), so no document
+    # is fetched twice and a skipped one consistently counts as "not found".
+    value_index_cache = {}
+    stored_ids = {}
+    value_budget = {"scanned_chars": 0, "cached_entries": 0, "checked_candidates": 0}
+    wanted_values = None
+
+    def stored_value_index(docnum):
+        if docnum in value_index_cache:
+            return value_index_cache[docnum]
+        index = None
+        if value_budget["scanned_chars"] < SIMILARITY_MAX_SCANNED_CHARS:
+            stored = searcher.stored_fields(docnum)
+            # The title is checked as well, since the query also runs on titles.
+            text = f'{stored.get("content") or ""}\n{stored.get("title") or ""}'
+            stored_ids[docnum] = stored.get("id")
+            # The text was read either way, so it always counts; once the budget is
+            # spent no further document is fetched.
+            value_budget["scanned_chars"] += len(text)
+            if value_budget["scanned_chars"] <= SIMILARITY_MAX_SCANNED_CHARS:
+                index = NumericValueIndex(text, wanted=wanted_values)
+                if value_budget["cached_entries"] + index.entry_count > SIMILARITY_MAX_CACHED_VALUE_ENTRIES:
+                    index = None
+                else:
+                    value_budget["cached_entries"] += index.entry_count
+        value_index_cache[docnum] = index
+        return index
+
+    document_length_cache = {}
+
+    def document_length(docnum):
+        if docnum not in document_length_cache:
+            document_length_cache[docnum] = reader.doc_field_length(docnum, "content", 0)
+        return document_length_cache[docnum]
+
+    usable_cache = {}
+
+    def is_usable(key):
+        """
+        Exact check, run only for candidates that are about to be selected. The
+        matcher skips deleted documents and checks phrase adjacency. For values the
+        stored text of a match must also contain the value itself: the index drops
+        one-character tokens, so `RE-2-123` would otherwise count as `RE-123`.
+        At most SIMILARITY_MAX_VERIFIED_DOCUMENTS documents are checked per
+        candidate; a candidate that stays undecided within that budget is not used.
+        """
+        if key in usable_cache:
+            return usable_cache[key]
+        if needs_value_check(key):
+            wanted_runs = [
+                runs for runs in (tuple(value_runs(label)) for label in labels[key])
+                if runs and len(runs) <= VALUE_INDEX_MAX_RUNS
+            ]
+            if not wanted_runs:
+                usable_cache[key] = False
+                return False
+            # Every value check runs a phrase query and reads documents, so a
+            # request checks a bounded number of values.
+            if value_budget["checked_candidates"] >= SIMILARITY_MAX_CHECKED_VALUES:
+                usable_cache[key] = False
+                return False
+            value_budget["checked_candidates"] += 1
+        docnums = searcher.docs_for_query(build_similarity_field_query("content", key))
+        if needs_value_check(key) and any(is_long_number(label) for label in labels[key]):
+            # The result query also runs on titles, so title matches are verified
+            # too. More matches than can be verified make the key unusable anyway.
+            limit = SIMILARITY_MAX_VERIFIED_DOCUMENTS + 1
+            title_docnums = searcher.docs_for_query(build_similarity_field_query("title", key))
+            docnums = sorted(set(islice(docnums, limit)) | set(islice(title_docnums, limit)))[:limit]
+
+        if not needs_value_check(key):
+            matches = 0
+            stop_at = (
+                min_document_frequency
+                if estimated_frequency(key) <= max_document_frequency
+                else math.floor(max_document_frequency) + 1
+            )
+            for _ in docnums:
+                matches += 1
+                if matches >= stop_at:
+                    break
+            usable = min_document_frequency <= matches <= max_document_frequency
+        else:
+            docnums = list(docnums)
+            # Long numbers must match exactly in the results as well, so every match
+            # is verified and the query is later limited to the verified documents.
+            needs_exact_hits = any(is_long_number(label) for label in labels[key])
+            if (
+                (needs_exact_hits and len(docnums) > SIMILARITY_MAX_VERIFIED_DOCUMENTS)
+                # Even if every unchecked match were rejected, too many would remain.
+                or len(docnums) > max_document_frequency + SIMILARITY_MAX_VERIFIED_DOCUMENTS
+            ):
+                usable_cache[key] = False
+                return False
+            # Smallest documents first: they are cheap to read, and a large bundled
+            # PDF is only read if the small ones do not decide the candidate.
+            candidates = heapq.nsmallest(SIMILARITY_MAX_VERIFIED_DOCUMENTS, docnums, key=document_length)
+            # Lossy matches may inflate the count, so both limits are checked on
+            # verified matches.
+            verified = []
+            usable = False
+            for position, docnum in enumerate(candidates):
+                value_index = stored_value_index(docnum)
+                if value_index is not None and any(value_index.contains(runs) for runs in wanted_runs):
+                    verified.append(docnum)
+                    if len(verified) > max_document_frequency:
+                        break
+                remaining = len(docnums) - position - 1
+                if (
+                    not needs_exact_hits
+                    and len(verified) >= min_document_frequency
+                    and len(verified) + remaining <= max_document_frequency
+                ):
+                    usable = True
+                    break
+            if needs_exact_hits:
+                usable = min_document_frequency <= len(verified) <= max_document_frequency
+                if usable and exact_hits is not None:
+                    exact_hits[key] = [stored_ids[docnum] for docnum in verified]
+        usable_cache[key] = usable
+        return usable
+
+    # Different original values can map to the same index tokens (`RE-1-123` and
+    # `RE-2-123` are both `re 123`), so every key keeps all of its labels. The
+    # query matches all of them, so all of them are shown.
+    labels = {}
+    ranked_segments = []
+    for segment in segments:
+        counts = Counter()
+        for key, label in iter_similarity_candidates(analyzer, segment):
+            counts[key] += 1
+            labels.setdefault(key, {})[label] = None
+
+        scored = []
+        for key, frequency in counts.items():
+            idf = estimated_idf(key)
+            if idf is None:
+                continue
+            score = math.log(frequency + 1) * idf
+            if key in SIMILARITY_GENERIC_DOCUMENT_TERMS:
+                score *= 0.25
+            scored.append((-score, -frequency, next(iter(labels[key])), key))
+        if scored:
+            scored.sort(key=lambda item: item[:3])
+            ranked_segments.append([key for _, _, _, key in scored])
+
+    wanted_values = WantedValues({
+        tuple(value_runs(label))
+        for ranked_keys in ranked_segments
+        for key in ranked_keys
+        if needs_value_check(key)
+        for label in labels[key]
+    })
+
+    selected = []
+    selected_keys = set()
+    numeric_count = 0
+    positions = [0] * len(ranked_segments)
+    while len(selected) < max_terms:
+        added_this_round = False
+        for index, ranked_keys in enumerate(ranked_segments):
+            while positions[index] < len(ranked_keys):
+                key = ranked_keys[positions[index]]
+                positions[index] += 1
+                if key in selected_keys:
+                    continue
+                is_numeric = is_numeric_similarity_term(key)
+                if is_numeric and numeric_count >= max_numeric_terms:
+                    continue
+                if not is_usable(key):
+                    continue
+                selected.append((" / ".join(labels[key]), key))
+                selected_keys.add(key)
+                numeric_count += int(is_numeric)
+                added_this_round = True
+                break
+            if len(selected) >= max_terms:
+                break
+        if not added_this_round:
+            break
+
+    return selected
 
 
 def format_search_hit(hit, index_name=None, metadata_documents=None):
@@ -8398,14 +8940,32 @@ def find_similar_documents(ix, source_content, exclude_id=None, limit=10, index_
         metadata_documents = ensure_document_metadata(index_name, ix=ix).get("documents", {})
 
     with ix.searcher() as searcher:
-        similarity_terms = select_similarity_terms(searcher, ix.schema, source_content)
+        exact_hits = {}
+        similarity_terms = select_similarity_terms(
+            searcher,
+            ix.schema,
+            source_content,
+            min_document_frequency=2 if exclude_id else 1,
+            exact_hits=exact_hits,
+        )
         if not similarity_terms:
             return [], []
 
+        def term_query(field_name, key):
+            query = build_similarity_field_query(field_name, key)
+            if key in exact_hits:
+                # Limit the term to documents verified to contain the exact long
+                # number. The id filter adds a negligible constant, so the score
+                # stays the term's own. (Whoosh 2.7's `Require` returns the
+                # documents NOT matched by its second query, so it cannot be used.)
+                id_filter = Or([Term("id", doc_id) for doc_id in exact_hits[key] if doc_id])
+                query = And([query, ConstantScoreQuery(id_filter, score=1e-9)])
+            return query
+
         combined_query = Or([
-            field_query
-            for term in similarity_terms
-            for field_query in (Term("content", term), Term("title", term))
+            term_query(field_name, key)
+            for _, key in similarity_terms
+            for field_name in ("content", "title")
         ])
 
         search_limit = limit + 1 if exclude_id else limit
@@ -8417,7 +8977,7 @@ def find_similar_documents(ix, source_content, exclude_id=None, limit=10, index_
             if len(results) >= limit:
                 break
 
-    return similarity_terms, results
+    return [label for label, _ in similarity_terms], results
 
 
 def read_pdf_text(file_path):
@@ -8836,6 +9396,284 @@ def index_info():
 # DEBUG!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 
+# From this many digits on, a value counts as a long number (invoice, customer or
+# contract number, date) and is only matched exactly. Shorter values such as
+# amounts also find near variants.
+LONG_NUMBER_MIN_DIGITS = 7
+
+
+# Amounts such as `12.345,67`, `1,234,567.89` or `12345,67` (optionally with a
+# sign or currency symbol) are not identifiers: they get near variants like any
+# other amount, however many digits they have.
+AMOUNT_PATTERN = re.compile(r"[+-]?(?:\d{1,3}(?:[.,'’]\d{3})+|\d+)[.,]\d{2}")
+
+
+def is_amount(value):
+    return AMOUNT_PATTERN.fullmatch((value or "").strip().strip("€$£").strip()) is not None
+
+
+def is_long_number(value):
+    """An identifier, date or other value with at least 7 digits; not an amount."""
+    return (
+        len(VALUE_DIGIT_PATTERN.findall(value or "")) >= LONG_NUMBER_MIN_DIGITS
+        and not is_amount(value)
+    )
+
+
+def query_has_long_number(query_str):
+    """Whether any word of a search query is a long number, ignoring query syntax."""
+    for chunk in (query_str or "").split():
+        chunk = re.sub(r"\^[\d.]+$", "", re.sub(r"^\w+:", "", chunk)).strip('()"+-~')
+        if is_long_number(chunk):
+            return True
+    return False
+
+
+class VerifiedDocnums:
+    """Set-like view: a document is "in" it if its stored field contains the value."""
+
+    def __init__(self, searcher, contains, fieldname):
+        self._searcher = searcher
+        self._contains = contains
+        self._fieldname = fieldname
+        self._cache = {}
+
+    def __contains__(self, docnum):
+        if docnum not in self._cache:
+            stored = recent_stored_fields(self._searcher, docnum)
+            self._cache[docnum] = self._contains(stored.get(self._fieldname))
+        return self._cache[docnum]
+
+
+RECENT_STORED_FIELDS_LIMIT = 16
+
+
+def recent_stored_fields(searcher, docnum):
+    """
+    Stored fields with a small per-searcher cache: the title and the content check
+    of one long number (and several numbers in one query) look at the same
+    document right after each other, so it is read only once.
+    """
+    cache = getattr(searcher, "_pdfsearch_recent_stored_fields", None)
+    if cache is None:
+        cache = OrderedDict()
+        searcher._pdfsearch_recent_stored_fields = cache
+    if docnum in cache:
+        cache.move_to_end(docnum)
+        return cache[docnum]
+    stored = searcher.stored_fields(docnum)
+    cache[docnum] = stored
+    if len(cache) > RECENT_STORED_FIELDS_LIMIT:
+        cache.popitem(last=False)
+    return stored
+
+
+class ExactValueFilterMatcher(FilterMatcher):
+    # Block-quality skipping would move the child past the filter.
+    def supports_block_quality(self):
+        return False
+
+
+class ExactValueQuery(WrappingQuery):
+    """
+    Matches what `child` (the index query for a long number) matches, but only in
+    documents whose stored field contains the exact value: the index drops
+    one-character tokens, so `RE-2024-1-00123` would otherwise also match
+    `RE-2024-2-00123`. Documents are checked lazily, so inside an AND only the
+    documents that also match the other parts are read. Scores stay the child's.
+    """
+
+    def __init__(self, child, value, fieldname, max_words_between=0):
+        WrappingQuery.__init__(self, child)
+        self.value = value
+        self.fieldname = fieldname
+        self.max_words_between = max_words_between
+        self._contains = build_exact_value_matcher(
+            value, min_runs=1, max_words_between=max_words_between, allow_spaces_in_value=True
+        )
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}({self.child!r}, {self.value!r}, {self.fieldname!r})"
+
+    # Whoosh reads `boost` on every child when it flattens nested groups
+    # (`rechnung OR 4711815`); WrappingQuery has none, so use the child's.
+    @property
+    def boost(self):
+        return getattr(self.child, "boost", 1.0)
+
+    @boost.setter
+    def boost(self, value):
+        self.child.boost = value
+
+    def __eq__(self, other):
+        return (
+            other.__class__ is self.__class__
+            and self.child == other.child
+            and self.value == other.value
+            and self.fieldname == other.fieldname
+            and self.max_words_between == other.max_words_between
+        )
+
+    def __hash__(self):
+        return hash((self.__class__.__name__, self.child, self.value, self.fieldname, self.max_words_between))
+
+    def _rewrap(self, child):
+        if child is NullQuery:
+            return child
+        return self.__class__(child, self.value, self.fieldname, self.max_words_between)
+
+    def normalize(self):
+        # WrappingQuery does not normalize its child (a one-word Phrase must
+        # become a Term, e.g. on fields without positions).
+        return self._rewrap(self.child.normalize())
+
+    def matcher(self, searcher, context=None):
+        matcher = self.child.matcher(searcher, context)
+        if not matcher.is_active():
+            return matcher
+        return ExactValueFilterMatcher(matcher, VerifiedDocnums(searcher, self._contains, self.fieldname))
+
+
+def dotted_suffix_query(fieldname, words, slop=1):
+    """
+    The index tokenizer keeps dotted words together, so the title `Rechnung
+    1234567.pdf` is indexed as `rechnung`, `1234567.pdf`, and neither `1234567` nor
+    `"Rechnung 1234567"` matches it. This query matches the words followed by such
+    a dotted suffix. Callers verify the exact value against the stored text.
+    """
+    if not words:
+        return None
+    last = Prefix(fieldname, f"{words[-1]}.")
+    if len(words) == 1:
+        return last
+    return Sequence([Term(fieldname, word) for word in words[:-1]] + [last], slop=slop)
+
+
+def exact_long_number_query(query, value, fieldname):
+    """Wrap the index query for `value` in an exact check if it is a long number."""
+    if (
+        query is None
+        or query is NullQuery
+        or not fieldname
+        or not is_long_number(value)
+        or build_exact_value_matcher(value, min_runs=1) is None
+    ):
+        return query
+    return ExactValueQuery(query, value, fieldname)
+
+
+class ExactValuePhrasePlugin(PhrasePlugin):
+    """
+    Long numbers in quotes (`"RE-2024-1-00123"`, `"Rechnung RE-2024-1-00123"`) get
+    the exact check too: the stored text must contain the whole phrase with the
+    exact number.
+    """
+
+    class PhraseNode(PhrasePlugin.PhraseNode):
+        def query(self, parser):
+            query = PhrasePlugin.PhraseNode.query(self, parser)
+            fieldname = self.fieldname or parser.fieldname
+            text = self.text or ""
+            chunks = text.split()
+            if query is None or query is NullQuery or not fieldname or not any(is_long_number(chunk) for chunk in chunks):
+                return query
+            # `Rechnung 1234567.pdf`: the index keeps `1234567.pdf` as one token.
+            words = [token.text for token in parser.schema[fieldname].analyzer(text)]
+            if not words:
+                return query  # Nothing indexed to match (`"1-2-3-4-5-6-7"`).
+            alternative = dotted_suffix_query(fieldname, words, slop=self.slop)
+            if alternative is not None:
+                query = Or([query, alternative])
+            # The whole phrase is checked, so the long number must be the one at
+            # the phrase, not another occurrence elsewhere in the document. With a
+            # proximity (`"Rechnung 1234567"~3`) words in between are allowed;
+            # the index skips stop words and one-letter words, so the text check
+            # allows twice as many.
+            max_words_between = 2 * (self.slop - 1) if self.slop > 1 else 0
+            return ExactValueQuery(query, text, fieldname, max_words_between=max_words_between)
+
+    class PhraseTagger(PhrasePlugin.PhraseTagger):
+        def create(self, parser, match):
+            node = PhrasePlugin.PhraseTagger.create(self, parser, match)
+            return ExactValuePhrasePlugin.PhraseNode(node.text, node.textstartchar, node.slop)
+
+    def taggers(self, parser):
+        return [(self.PhraseTagger(self.expr), 0)]
+
+
+class PhraseMultitokenQueryParser(QueryParser):
+    """
+    The index tokenizer splits `123,45` into `123` and `45`. The default parser
+    would join them with AND and match any document that contains both numbers
+    anywhere. For values with digits (amounts, invoice numbers) a phrase requires
+    the parts side by side instead. Words such as `alpha-beta` keep the default.
+    The index stores positions, so existing indexes need no rebuild.
+
+    With `exact_long_numbers`, every long number in the query (plain or quoted,
+    inside groups, fields, boosts and boolean operators) matches only exactly.
+    Wildcards are left as they are. (Fuzzy syntax is not enabled in this parser,
+    so `4711815~` is the plain, exact number.)
+    """
+
+    def __init__(self, *args, exact_long_numbers=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.exact_long_numbers = exact_long_numbers
+        if exact_long_numbers:
+            self.remove_plugin_class(PhrasePlugin)
+            self.add_plugin(ExactValuePhrasePlugin())
+
+    def term_query(self, fieldname, text, termclass, boost=1.0, tokenize=True, removestops=True):
+        # Decide on the raw input: the analyzer may already have dropped the digit
+        # (`alpha-1-beta` becomes `alpha`, `beta`).
+        self._raw_term_has_digit = bool(VALUE_DIGIT_PATTERN.search(text))
+        query = super().term_query(fieldname, text, termclass, boost, tokenize, removestops)
+        if self.exact_long_numbers and termclass is Term:
+            query = exact_long_number_query(query, text, fieldname)
+        return query
+
+    def multitoken_query(self, spec, texts, fieldname, termclass, boost):
+        if getattr(self, "_raw_term_has_digit", False):
+            spec = "phrase"
+        return super().multitoken_query(spec, texts, fieldname, termclass, boost)
+
+
+FUZZY_SEARCH_TIME_LIMIT_SECONDS = 0.5
+
+
+def parse_single_value_query(query_str, field_names):
+    """
+    Return (value, field names to check) if the query is a single value, such as
+    `RE-2024-1-00123`, `"RE-2024-1-00123"`, `(RE-2024-1-00123)` or
+    `content:RE-2024-1-00123`; otherwise (None, field names).
+    """
+    value = (query_str or "").strip()
+    fields = ("content", "title")
+    while True:
+        if len(value) > 2 and value[0] == "(" and value[-1] == ")":
+            value = value[1:-1].strip()
+            continue
+        prefix, separator, rest = value.partition(":")
+        if separator and prefix in field_names and prefix in ("content", "title") and rest:
+            fields = (prefix,)
+            value = rest.strip()
+            continue
+        break
+    if len(value) > 2 and value[0] == value[-1] == '"':
+        # Inside quotes everything is literal text, parentheses included.
+        value = value[1:-1]
+        return (value, fields) if re.fullmatch(r'[^\s"]+', value) else (None, fields)
+    if re.fullmatch(r'[^\s"*?()^~]+', value) and value.split(":", 1)[0] not in field_names:
+        return value, fields
+    return None, fields
+
+
+def build_search_query_parser(fieldnames, schema, fieldboosts=None, exact_long_numbers=False):
+    # Same setup as whoosh.qparser.MultifieldParser, which is a factory function.
+    parser = PhraseMultitokenQueryParser(None, schema, exact_long_numbers=exact_long_numbers)
+    parser.add_plugin(MultifieldPlugin(fieldnames, fieldboosts=fieldboosts))
+    return parser
+
+
 @app.route('/search', methods=['GET'])
 def search():
     """
@@ -8849,37 +9687,108 @@ def search():
         metadata_documents = ensure_document_metadata(index_name, ix=ix).get("documents", {})
 
         with ix.searcher() as searcher:
-            # Define a MultifieldParser for both title and content with field boosts
-            qp = MultifieldParser(
+            # Long numbers such as `4711815` or `RE-2024-1-00123` must match exactly,
+            # checked against the stored text: the index drops one-character tokens,
+            # so the query alone would also match `RE-2024-2-00123` or `4711815-4`.
+            # A query that is just one value is checked lazily on the ranked hits,
+            # which reads only as many documents as needed for 50 results. Any other
+            # query checks every long number inside the parsed query.
+            long_number = query_has_long_number(query_str)
+            single_value, value_fields = parse_single_value_query(query_str, ix.schema.names())
+            is_single_value = single_value is not None
+            contains_value = None
+            if long_number and is_single_value:
+                contains_value = build_exact_value_matcher(
+                    single_value, min_runs=1, allow_spaces_in_value=True
+                )
+
+            # Parse across title and content with field boosts; split numbers become phrases
+            qp = build_search_query_parser(
                 ["title", "content"],
                 schema=ix.schema,
-                fieldboosts={"title": 2.0, "content": 1.0}  # Boost title relevance
+                fieldboosts={"title": 2.0, "content": 1.0},  # Boost title relevance
+                exact_long_numbers=long_number and contains_value is None,
             )
-
-            # Parse the main query
             main_query = qp.parse(query_str)
 
-            # Create fuzzy queries for both title and content
-            fuzzy_query_title = FuzzyTerm("title", query_str, maxdist=2)  # Fuzzy matching for title
-            fuzzy_query_content = FuzzyTerm("content", query_str, maxdist=2)  # Fuzzy matching for content
+            if contains_value:
+                # Also match the value followed by a dotted suffix (`1234567.pdf`);
+                # the exact check on the hits keeps only real occurrences.
+                words = [token.text for token in ix.schema["content"].analyzer(single_value)]
+                alternatives = [dotted_suffix_query(field_name, words) for field_name in value_fields]
+                exact_query = Or([main_query] + [query for query in alternatives if query is not None])
+            elif long_number:
+                exact_query = main_query
+            else:
+                # Add partial match queries (e.g., searching for substrings)
+                exact_query = Or([
+                    main_query,
+                    Term("title", query_str.lower()),
+                    Term("content", query_str.lower()),
+                ])
 
-            # Add partial match queries (e.g., searching for substrings)
-            partial_query_title = Term("title", query_str.lower())
-            partial_query_content = Term("content", query_str.lower())
-
-            # Combine the main query with fuzzy and partial match queries
-            combined_query = Or([
-                main_query,
-                fuzzy_query_title,
-                fuzzy_query_content,
-                partial_query_title,
-                partial_query_content
-            ])
-
-            # Execute the search
-            hits = searcher.search(combined_query, limit=50)
+            result_limit = 50
+            seen_docnums = set()
+            # With a value check, rejected hits must not use up the 50 places, so all
+            # hits are ranked and checked lazily until 50 verified ones are found.
+            hits = searcher.search(exact_query, limit=None if contains_value else result_limit)
             for hit in hits:
+                if contains_value and not any(
+                    contains_value(hit.get(field_name)) for field_name in value_fields
+                ):
+                    continue
+                seen_docnums.add(hit.docnum)
                 results.append(format_search_hit(hit, index_name=index_name, metadata_documents=metadata_documents))
+                if len(results) >= result_limit:
+                    break
+
+            # Near variants (typos, `123,45` also finds `123.46`) come after all exact
+            # hits, so a long document with the exact value never ranks below a short
+            # one with a variant. Long numbers get no variants: a near invoice number
+            # is a different invoice.
+            if not long_number and len(results) < result_limit:
+                # A single value keeps its field (`title:123,45` only searches titles).
+                fuzzy_value = (single_value if is_single_value else query_str).lower()
+                fuzzy_fields = value_fields if is_single_value else ("title", "content")
+                fuzzy_queries = [
+                    FuzzyTerm(field_name, fuzzy_value, maxdist=2) for field_name in fuzzy_fields
+                ]
+                # The index splits `123,45` into `123` and `45`, so the whole-string
+                # fuzzy term never sees `123,46`. A sequence of fuzzy parts does.
+                if is_single_value and VALUE_DIGIT_PATTERN.search(single_value):
+                    parts = [token.text for token in ix.schema["content"].analyzer(single_value)]
+                    if len(parts) > 1:
+                        for field_name in fuzzy_fields:
+                            fuzzy_queries.append(Sequence([
+                                FuzzyTerm(field_name, part, maxdist=1) for part in parts
+                            ]))
+                fuzzy_query = Or(fuzzy_queries)
+                # The default matcher yields hits one by one, so the time limit
+                # below can stop it; Whoosh's array matcher for small segments
+                # preloads blocks of 2,048 documents and cannot be interrupted.
+                fuzzy_query.matcher_type = Or.DEFAULT_MATCHER
+                # Variants of short numbers (`12x`, `4x`) occur in almost every
+                # invoice, so the fuzzy part sequence can be slow on a large index.
+                # Near variants are a bonus: stop after the time limit and keep the
+                # variants found so far.
+                # (TimeLimitCollector bypasses a wrapped collector's mask, so exact
+                # hits are skipped here instead.)
+                collector = TimeLimitCollector(
+                    searcher.collector(limit=result_limit - len(results) + len(seen_docnums)),
+                    timelimit=FUZZY_SEARCH_TIME_LIMIT_SECONDS,
+                    use_alarm=False,  # SIGALRM only works in the main thread.
+                )
+                try:
+                    searcher.search_with_collector(fuzzy_query, collector)
+                except TimeLimit:
+                    collector.finish()  # Stops the timer; the hits so far stay.
+                    logger.info(f"Fuzzy search for {query_str!r} stopped after the time limit.")
+                for hit in collector.results():
+                    if hit.docnum in seen_docnums:
+                        continue
+                    results.append(format_search_hit(hit, index_name=index_name, metadata_documents=metadata_documents))
+                    if len(results) >= result_limit:
+                        break
 
         return jsonify(results)
 
