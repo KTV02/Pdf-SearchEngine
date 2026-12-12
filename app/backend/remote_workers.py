@@ -177,8 +177,9 @@ class RemoteWorkerStore:
 
     def delete_worker(self, worker_id):
         """
-        Revoke a worker. Its active job and the jobs waiting for this worker fail;
-        another worker must not see PDFs that were meant for this one only.
+        Revoke a worker. Its active job fails, also if the result is already
+        uploaded. So do the jobs that wait for this worker: another one must not
+        see PDFs that were meant for this one only.
         """
         with self._lock:
             state = self._load()
@@ -188,13 +189,17 @@ class RemoteWorkerStore:
             self._live.pop(worker_id, None)
             failed = []
             for job in state["jobs"].values():
-                holds = job.get("claimed_by") == worker_id and job["state"] in WORKER_JOB_STATES
+                holds = job.get("claimed_by") == worker_id and job["state"] in WORKER_JOB_STATES + ("uploaded",)
                 waits = job.get("worker_id") == worker_id and job["state"] == "queued"
                 if holds or waits:
                     self._finish(job, "failed", "The worker was removed.")
                     failed.append(dict(job))
             self._save(state)
             return True, failed
+
+    def has_worker(self, worker_id):
+        with self._lock:
+            return worker_id in self._load()["workers"]
 
     def authenticate(self, token):
         if not isinstance(token, str) or not token.startswith(TOKEN_PREFIX) or len(token) > 200:

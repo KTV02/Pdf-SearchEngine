@@ -3248,6 +3248,11 @@ def validate_index_config_for_save(config):
             raise ValueError("Cloud preview folder must be inside the configured cloud root")
 
 
+# Held while a remote rebuild goes live and while index settings are written, so the
+# settings cannot change between the last check and the switch.
+index_publication_locks = defaultdict(threading.Lock)
+
+
 def save_index_config(index_name, requested_config, validate=True):
     index_name = validate_index_name(index_name)
     requested_config = requested_config if isinstance(requested_config, dict) else {}
@@ -3269,7 +3274,8 @@ def save_index_config(index_name, requested_config, validate=True):
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(normalized, f, indent=4)
-        os.replace(temp_path, get_index_config_path(index_name))
+        with index_publication_locks[index_name]:
+            os.replace(temp_path, get_index_config_path(index_name))
     finally:
         if os.path.exists(temp_path):
             os.remove(temp_path)
@@ -10235,6 +10241,51 @@ def public_remote_job(job):
     }
 
 
+class LiveIndex:
+    """The documents of an index as it is now. Raises if it cannot be read."""
+
+    def __init__(self, index_name):
+        index_path = os.path.join(INDEX_FOLDER, index_name)
+        if not index.exists_in(index_path):
+            raise RuntimeError("no index found")
+        config = load_index_config(index_name)
+        cloud_root = config["cloud"]["root_path"] if index_has_cloud_source(index_name, config) else None
+        self.searcher = index.open_dir(index_path).searcher()
+        try:
+            self.uploads = {}  # path -> document number
+            self.cloud = {}
+            for docnum in self.searcher.reader().all_doc_ids():
+                path = self.searcher.stored_fields(docnum).get("path") or ""
+                group = self.cloud if cloud_root and path_within(cloud_root, path) else self.uploads
+                group[path] = docnum
+        except BaseException:
+            self.close()
+            raise
+
+    def document(self, docnum):
+        return self.searcher.stored_fields(docnum)
+
+    def close(self):
+        self.searcher.close()
+
+
+def open_live_index(index_name):
+    try:
+        return LiveIndex(index_name)
+    except Exception as error:
+        logger.warning("The current index of '%s' cannot be read: %s", index_name, error)
+        return None
+
+
+def ensure_pdfs_available(files, live):
+    """
+    No PDF at all means that the storage is not available, unless the current index
+    (None if it cannot be read) says that there are no uploaded documents.
+    """
+    if not files and (live is None or live.uploads):
+        raise ValueError("The PDFs of this index were not found. Is the PDF storage available?")
+
+
 def remote_rebuild_obstacle(index_name):
     """Why a worker must not rebuild this index (any more), or None."""
     if not os.path.isdir(os.path.join(INDEX_FOLDER, index_name)):
@@ -10334,9 +10385,13 @@ def admin_create_remote_rebuild():
         if remote_worker_store.active_job_for_index(index_name):
             raise ValueError("A remote rebuild of this index is already queued or running.")
         files = list_index_pdf_files(index_name)
-        if not files and any(document.get("source") == "standalone"
-                             for document in load_document_metadata(index_name)["documents"].values()):
-            raise ValueError("The PDFs of this index were not found. Is the PDF storage available?")
+        if not files:
+            live = open_live_index(index_name)
+            try:
+                ensure_pdfs_available(files, live)
+            finally:
+                if live:
+                    live.close()
         task_id = str(uuid.uuid4())
         job = remote_worker_store.create_job(index_name, task_id, files, worker_id=worker_id)
         waiting = "Waiting for a remote worker"
@@ -10372,6 +10427,8 @@ def current_remote_worker():
     worker = remote_worker_store.authenticate(header[len("Bearer "):].strip())
     if worker is None:
         raise PermissionError("Invalid worker token")
+    # Before this request counts as a sign of life: an expired claim stays expired.
+    expire_remote_worker_jobs()
     return worker
 
 
@@ -10410,7 +10467,6 @@ def remote_worker_heartbeat():
         worker = current_remote_worker()
         info = request.get_json(silent=True) or {}
         public = remote_worker_store.heartbeat(worker["id"], info)
-        expire_remote_worker_jobs()
         return jsonify({
             "worker": public,
             "compatible": remote_worker_incompatibility(info) is None,
@@ -10430,7 +10486,6 @@ def remote_worker_claim_job():
         reason = remote_worker_incompatibility(info)
         if reason:
             return jsonify({"error": reason}), 409
-        expire_remote_worker_jobs()
         while True:
             job, failed_jobs = remote_worker_store.claim_job(worker["id"])
             for failed_job in failed_jobs:
@@ -10645,44 +10700,29 @@ def apply_remote_changes(ix, job, manifest, summary):
     """
     index_name = job["index_name"]
     pdf_folder = os.path.join(PDF_FOLDER, index_name)
-    config = load_index_config(index_name)
-    cloud_root = config["cloud"]["root_path"] if index_has_cloud_source(index_name, config) else None
     current = {entry["name"]: entry for entry in list_index_pdf_files(index_name)}
-    if manifest and not current:
-        raise ValueError("The PDFs of this index were not found. Is the PDF storage available?")
     snapshot = {entry["name"]: entry for entry in manifest}
     ids_by_file = {document["file"]: document["id"] for document in summary["documents"]}
     removed = [entry for entry in manifest
                if entry["name"] not in current
                or manifest_entry_key(current[entry["name"]]) != manifest_entry_key(entry)]
 
-    live = None
-    live_documents = {}  # path -> document number in the live index
+    live = open_live_index(index_name)
     try:
-        index_path = os.path.join(INDEX_FOLDER, index_name)
-        if index.exists_in(index_path):
-            live = index.open_dir(index_path).searcher()
-            live_documents = {live.stored_fields(docnum).get("path"): docnum
-                              for docnum in live.reader().all_doc_ids()}
-    except Exception as error:
-        if live is not None:
-            live.close()
-        if cloud_root:
+        ensure_pdfs_available(current, live)
+        if live is None and index_has_cloud_source(index_name):
             raise RuntimeError("The current index cannot be read, so its cloud documents cannot be kept. "
-                               "Rebuild it on the server") from error
-        logger.warning("The current index of '%s' cannot be read: %s", index_name, error)
-        live, live_documents = None, {}
+                               "Rebuild it on the server")
 
-    try:
         # The worker skips a file with the same text as an earlier one. Check that
         # here if the file has its own document now, or if the earlier one is gone.
-        check_all = any(entry["n"] in ids_by_file for entry in removed)
+        check_all = live is None or any(entry["n"] in ids_by_file for entry in removed)
         duplicates = {}
         names = {entry["n"]: entry["name"] for entry in manifest}
         for item in summary.get("failed") or []:
             name = names.get(item.get("n")) if isinstance(item, dict) else None
             if (name and "already indexed" in str(item.get("error")) and not check_all
-                    and os.path.join(pdf_folder, name) not in live_documents):
+                    and os.path.join(pdf_folder, name) not in live.uploads):
                 duplicates[item["n"]] = {"file": name, "error": str(item["error"])}
         added = [entry for name, entry in current.items()
                  if name not in snapshot
@@ -10690,8 +10730,7 @@ def apply_remote_changes(ix, job, manifest, summary):
                  or (snapshot[name]["n"] not in ids_by_file and snapshot[name]["n"] not in duplicates)]
         added_names = {entry["name"] for entry in added}
         failed = [item for item in duplicates.values() if item["file"] in current and item["file"] not in added_names]
-        cloud_documents = [docnum for path, docnum in live_documents.items()
-                           if cloud_root and path_within(cloud_root, path)]
+        cloud_documents = list(live.cloud.values()) if live else []
         if not removed and not added and not cloud_documents:
             return 0, 0, failed
 
@@ -10706,7 +10745,7 @@ def apply_remote_changes(ix, job, manifest, summary):
 
         def keep_live_document(docnum):
             """Index the stored text again, with the current schema."""
-            document = index_document_for_schema(ix, live.stored_fields(docnum))
+            document = index_document_for_schema(ix, live.document(docnum))
             if document["id"] in taken_ids:
                 return False
             writer.add_document(**document)
@@ -10723,26 +10762,31 @@ def apply_remote_changes(ix, job, manifest, summary):
                 path = os.path.join(pdf_folder, entry["name"])
                 try:
                     document = build_index_document(path, entry["name"])
-                    if document["id"] in taken_ids:
-                        raise DuplicateDocumentError("Duplicate file detected — error: already indexed")
-                    writer.update_document(**index_document_for_schema(ix, document))
-                    taken_ids.add(document["id"])
-                    indexed += 1
                 except Exception as error:
+                    if live is None:
+                        raise RuntimeError(f"Neither {entry['name']} nor the current index can be read, so its "
+                                           "document cannot be kept") from error
                     message = str(error)
-                    if (not isinstance(error, DuplicateDocumentError) and path in live_documents
-                            and keep_live_document(live_documents[path])):
+                    if path in live.uploads and keep_live_document(live.uploads[path]):
                         message += " (its previous version stays in the index)"
                     failed.append({"file": entry["name"], "error": message})
+                    continue
+                if document["id"] in taken_ids:
+                    failed.append({"file": entry["name"], "error": "Duplicate file detected — error: already indexed"})
+                    continue
+                writer.update_document(**index_document_for_schema(ix, document))
+                taken_ids.add(document["id"])
+                indexed += 1
             for docnum in cloud_documents:
                 keep_live_document(docnum)
             writer.commit()
         except BaseException:
-            writer.cancel()
+            if not writer.is_closed:
+                writer.cancel()
             raise
         return indexed, len(removed), failed
     finally:
-        if live is not None:
+        if live:
             live.close()
 
 
@@ -10753,12 +10797,13 @@ def apply_remote_rebuild(job_id, worker_name):
     server since the job started, then installs it as the next index generation.
     Until then the live index stays untouched.
     """
+    staging = os.path.join(REMOTE_WORKER_STAGING_FOLDER, job_id)
     job = remote_worker_store.update_job(job_id, expected_states=("uploaded",), state="applying")
-    if job is None:
+    if job is None:  # The worker was removed.
+        shutil.rmtree(staging, ignore_errors=True)
         return
     index_name, task_id = job["index_name"], job["task_id"]
     index_path = os.path.join(INDEX_FOLDER, index_name)
-    staging = os.path.join(REMOTE_WORKER_STAGING_FOLDER, job_id)
     installed = False
     try:
         obstacle = remote_rebuild_obstacle(index_name)
@@ -10774,11 +10819,15 @@ def apply_remote_rebuild(job_id, worker_name):
         added, removed, failed = apply_remote_changes(ix, job, manifest, summary)
         with ix.searcher() as searcher:
             document_count = searcher.doc_count()
-        obstacle = remote_rebuild_obstacle(index_name)  # That took a while.
-        if obstacle:
-            raise ValueError(obstacle.rstrip("."))
         backup_path = os.path.join(REMOTE_WORKER_STAGING_FOLDER, "previous", index_name)
-        install_index_files(new_index_dir, index_path, backup_path, create_index_schema())
+        with index_publication_locks[index_name]:
+            # The settings may have changed until now, but not before the index is live.
+            obstacle = remote_rebuild_obstacle(index_name)
+            if not obstacle and not remote_worker_store.has_worker(job["claimed_by"]):
+                obstacle = "The worker was removed."
+            if obstacle:
+                raise ValueError(obstacle.rstrip("."))
+            install_index_files(new_index_dir, index_path, backup_path, create_index_schema())
         installed = True
         ensure_document_metadata(index_name)
         # The cloud documents are in the new index already. Changes in the cloud

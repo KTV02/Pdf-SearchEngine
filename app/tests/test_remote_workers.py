@@ -2,6 +2,7 @@ import io
 import json
 import os
 import tarfile
+import threading
 import time
 
 import pytest
@@ -805,6 +806,151 @@ def test_hybrid_rebuild_stops_if_the_cloud_documents_cannot_be_kept(remote, tmp_
 
     _, client = remote.add_worker()
     monkeypatch.setattr(module.index, "open_dir", unreadable)
+    task = rebuild(remote, tmp_path, client)
+    assert task["status"] == "failed"
+    assert "cloud documents cannot be kept" in task["message"]
+
+
+def test_first_upload_during_a_rebuild_is_not_lost_with_the_storage(remote, tmp_path):
+    """The job started with an empty index, so its snapshot has no files."""
+    from remote_worker import run_job
+
+    folder = index_folder(tmp_path)
+    _, client = remote.add_worker()
+    started = remote.start_rebuild()
+    job = claim(client)
+    write_text_pdf(folder / "first.pdf", "Erstes Dokument")
+    remote.module.add_to_index("test_index", str(folder / "first.pdf"), "first.pdf")
+    folder.rename(tmp_path / "unmounted")
+    run_job(client, job, str(tmp_path / "cache"), processes=1)
+    task = remote.wait_for_task(started["task_id"])
+    assert (task["status"], "storage" in task["message"]) == ("failed", True)
+    assert found_titles(remote, "Erstes") == ["first.pdf"]
+
+
+def test_missing_storage_is_noticed_without_metadata(remote, tmp_path):
+    folder = index_folder(tmp_path)
+    write_text_pdf(folder / "a.pdf", "Alpha")
+    remote.module.add_to_index("test_index", str(folder / "a.pdf"), "a.pdf")
+    os.remove(remote.module.get_document_metadata_path("test_index"))
+    folder.rename(tmp_path / "unmounted")
+    response = remote.app_client.post("/admin/remote-workers/jobs", json={"index_name": "test_index"},
+                                      headers=BYPASS_HEADERS)
+    assert (response.status_code, "storage" in response.get_json()["error"]) == (400, True)
+
+
+def test_rebuild_after_the_last_document_was_deleted(remote, tmp_path):
+    from remote_worker import run_job
+
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    _, client = remote.add_worker()
+    started = remote.start_rebuild()
+    job = claim(client)
+    os.remove(index_folder(tmp_path) / "a.pdf")  # It is not in the current index either.
+    run_job(client, job, str(tmp_path / "cache"), processes=1)
+    task = remote.wait_for_task(started["task_id"])
+    assert (task["status"], task["result"]["document_count"]) == ("done", 0)
+
+
+@pytest.mark.parametrize("pdf_readable", [True, False])
+def test_rebuild_of_an_unreadable_index_needs_all_files(remote, tmp_path, monkeypatch, pdf_readable):
+    module = remote.module
+    pdf = index_folder(tmp_path) / "a.pdf"
+    write_text_pdf(pdf, "Alpha")
+    module.add_to_index("test_index", str(pdf), "a.pdf")
+    if not pdf_readable:
+        pdf.write_bytes(b"damaged")
+
+    def unreadable(_index_name):
+        raise OSError("input/output error")
+
+    monkeypatch.setattr(module, "LiveIndex", unreadable)
+    _, client = remote.add_worker()
+    task = rebuild(remote, tmp_path, client)
+    assert task["status"] == ("done" if pdf_readable else "failed")
+    assert indexed_titles(module) == ["a.pdf"]
+
+
+def test_settings_cannot_change_while_the_index_goes_live(remote, tmp_path, monkeypatch):
+    module = remote.module
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    install = module.install_index_files
+    saved_during_install = []
+
+    def install_with_config_change(*args):
+        change = threading.Thread(
+            target=lambda: module.save_index_config("test_index", {"mode": "cloud"}, validate=False))
+        change.start()
+        change.join(0.5)
+        saved_during_install.append(module.load_index_config("test_index")["mode"])
+        install(*args)
+        changes.append(change)
+
+    changes = []
+    monkeypatch.setattr(module, "install_index_files", install_with_config_change)
+    _, client = remote.add_worker()
+    assert rebuild(remote, tmp_path, client)["status"] == "done"
+    changes[0].join(5)
+    assert saved_during_install == ["standalone"]
+    assert module.load_index_config("test_index")["mode"] == "cloud"
+
+
+@pytest.mark.parametrize("moment", ["uploaded", "applying"])
+def test_result_of_a_removed_worker_is_not_installed(remote, tmp_path, monkeypatch, moment):
+    from remote_worker import run_job
+
+    module = remote.module
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    worker, client = remote.add_worker()
+
+    def remove_worker():
+        path = f"/admin/remote-workers/{worker['id']}"
+        assert module.app.test_client().delete(path, headers=BYPASS_HEADERS).status_code == 200
+
+    if moment == "applying":
+        validate = module.validate_remote_index
+        monkeypatch.setattr(module, "validate_remote_index", lambda *args: (remove_worker(), validate(*args))[1])
+    started = remote.start_rebuild()
+    with module.task_queue.get_lock("test_index"):
+        run_job(client, claim(client), str(tmp_path / "cache"), processes=1)
+        if moment == "uploaded":
+            remove_worker()
+    task = remote.wait_for_task(started["task_id"])
+    assert (task["status"], "removed" in task["message"]) == ("failed", True)
+    module.task_queue.queues["test_index"].join()
+    assert indexed_titles(module) == []
+    assert not os.path.exists(os.path.join(module.REMOTE_WORKER_STAGING_FOLDER, started["job"]["id"]))
+
+
+@pytest.mark.parametrize("path", ["heartbeat", "progress"])
+def test_late_sign_of_life_does_not_revive_a_claim(remote, path):
+    import remote_workers
+    from remote_worker import JobCancelled
+
+    _, client = remote.add_worker()
+    remote.start_rebuild()
+    job = claim(client)
+    store = remote.module.remote_worker_store
+    clock = store.clock
+    store.clock = lambda: clock() + remote_workers.JOB_WORKER_TIMEOUT_SECONDS + 1
+    if path == "heartbeat":
+        client.request("POST", "/worker/heartbeat", json={})
+    else:
+        with pytest.raises(JobCancelled):
+            client.job_request(job, "POST", "progress", json={})
+    assert store.get_job(job["id"])["state"] == "queued"
+
+
+def test_hybrid_rebuild_stops_if_the_current_index_is_missing(remote, tmp_path):
+    module = remote.module
+    write_text_pdf(index_folder(tmp_path) / "local.pdf", "Lokal")
+    module.save_index_config("test_index", {"mode": "hybrid", "cloud": {
+        "provider": "mounted_folder", "root_path": str(tmp_path / "cloud")}}, validate=False)
+    live_folder = module.get_index_folder_path("test_index")
+    for name in os.listdir(live_folder):
+        if name.endswith(".toc"):
+            os.remove(os.path.join(live_folder, name))
+    _, client = remote.add_worker()
     task = rebuild(remote, tmp_path, client)
     assert task["status"] == "failed"
     assert "cloud documents cannot be kept" in task["message"]

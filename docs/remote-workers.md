@@ -71,7 +71,7 @@ Use one token per computer. Two programs with the same token would take the job 
 
 ## Security
 
-- A token allows its worker to see the PDFs of the job it is working on, as they were when the job was started, and to replace that index, nothing else. The server stores only a hash of it. **Remove** in the admin panel revokes it at once.
+- A token allows its worker to see the PDFs of the job it is working on, as they were when the job was started, and to replace that index, nothing else. The server stores only a hash of it. **Remove** in the admin panel revokes it at once, and a result of this worker that is not installed yet is discarded.
 - Only administrators can add workers and start rebuilds.
 - The server does not trust the uploaded files. It accepts only plain index files, loads only known index data types from them, and checks that every document has the title and path of a PDF in the job. The document **text** comes from the worker, so only use computers you trust.
 - The worker's cache contains your PDFs until the next job or until you delete the volume. Use an encrypted disk on that computer, or remove the volume after the rebuild.
