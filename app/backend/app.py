@@ -2656,6 +2656,11 @@ def download_google_drive_file(connection, remote_item, local_path):
     )
 
 
+def newest_file_key(modified_at, item_id):
+    """Order of cloud files with the same path; the id decides between equal times."""
+    return str(modified_at or ""), str(item_id or "")
+
+
 def find_google_drive_child_file(connection, parent_id, file_name):
     file_name_query = google_drive_query_string(file_name)
     parent_id_query = google_drive_query_string(parent_id)
@@ -2664,10 +2669,9 @@ def find_google_drive_child_file(connection, parent_id, file_name):
         f"'{parent_id_query}' in parents and name = '{file_name_query}' and trashed = false",
         "id, name, mimeType, size, md5Checksum, modifiedTime, version",
     )
-    for item in matches:
-        if item.get("name") == file_name:
-            return item
-    return matches[0] if matches else None
+    # Several files can have the same name. Take the one that the sync takes.
+    exact = [item for item in matches if item.get("name") == file_name] or matches
+    return max(exact, key=lambda item: newest_file_key(item.get("modifiedTime"), item.get("id")), default=None)
 
 
 def upload_google_drive_file_to_path(connection, remote_file_path, local_file_path, content_type="application/octet-stream"):
@@ -3147,7 +3151,8 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
     # Google Drive allows several files with the same name in a folder: take the newest.
     remote_by_relative_path = {
         item["relative_path"]: item
-        for item in sorted(remote_files, key=lambda item: str(item.get("last_modified_at") or ""))
+        for item in sorted(remote_files, key=lambda item: newest_file_key(
+            item.get("last_modified_at"), item.get("remote_item_id")))
     }
     manifest = load_provider_sync_manifest(root_path)
     manifest_files = manifest["files"]

@@ -3830,6 +3830,27 @@ def test_sync_released_by_the_coordinator_still_continues_after_a_restart(mirror
                      ("task_finished", [])]
 
 
+@pytest.mark.parametrize("times", [("2026-01-01", "2026-03-01", "2026-02-01"), ("2026-01-01",) * 3])
+def test_google_drive_changes_the_file_that_the_sync_took(backend_module, monkeypatch, times):
+    """With several files of the same name, a deletion must not hit another one."""
+    files = [{"id": f"id-{number}", "name": "a.pdf", "mimeType": "application/pdf", "modifiedTime": time}
+             for number, time in enumerate(times, 1)]
+    monkeypatch.setattr(backend_module, "google_drive_list_files", lambda *_args: list(files))
+    monkeypatch.setattr(backend_module, "google_drive_folder_path", lambda *_args, **_kwargs: {"id": "root"})
+    downloads, deletions = [], []
+    monkeypatch.setattr(backend_module, "get_connected_provider_connection", lambda *_args: {"id": "connection"})
+    backend_module.sync_api_provider_connection_folder(
+        "test_index", {"cloud": {"root_path": str(backend_module.MANAGED_CLOUD_FOLDER)}}, "google_drive",
+        backend_module.list_google_drive_pdf_files,
+        lambda _connection, item, _path: downloads.append(item["remote_item_id"]))
+    monkeypatch.setattr(backend_module, "google_drive_request",
+                        lambda _connection, method, endpoint, **_kwargs: deletions.append((method, endpoint)))
+    backend_module.delete_google_drive_file_by_path({}, "a.pdf")
+    assert deletions == [("DELETE", f"/files/{downloads[0]}")]
+    assert len(downloads) == 1
+    assert downloads == (["id-2"] if len(set(times)) > 1 else ["id-3"])
+
+
 def test_two_cloud_files_with_the_same_name(mirrored_index, monkeypatch):
     """Google Drive allows that."""
     module = mirrored_index.module
