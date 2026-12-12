@@ -8,6 +8,7 @@ from whoosh.query.wrappers import WrappingQuery
 from whoosh.matching.wrappers import FilterMatcher
 from whoosh.qparser import QueryParser
 from whoosh.collectors import TimeLimit, TimeLimitCollector
+from whoosh.reading import TermNotFound
 from whoosh.qparser.plugins import MultifieldPlugin, PhrasePlugin
 from whoosh.analysis import StemmingAnalyzer
 from PyPDF2 import PdfReader, PdfWriter
@@ -2692,9 +2693,9 @@ def find_google_drive_child_file(connection, parent_id, file_name, synced_item_i
     """
     The file with this name in a folder, or None. Several items can have the same name.
 
-    For an indexed document, `synced_item_id` is the id of the file that its local
-    copy came from ("" if unknown). Only that file is the document, so this raises if
-    the name now stands for something else, instead of changing another file.
+    For an indexed document, `synced_item_id` is the id of the file that it came
+    from. Only that file is the document, so this raises if the name now stands for
+    something else, instead of changing another file.
     """
     file_name_query = google_drive_query_string(file_name)
     parent_id_query = google_drive_query_string(parent_id)
@@ -2710,8 +2711,6 @@ def find_google_drive_child_file(connection, parent_id, file_name, synced_item_i
             raise RuntimeError(f"'{file_name}' was replaced in Google Drive. Sync the index, then try again")
         return synced
     files = [item for item in matches if item.get("name") == file_name] or matches
-    if synced_item_id is not None and len(files) > 1:
-        raise RuntimeError(f"Google Drive has several files named '{file_name}'. Sync the index, then try again")
     return max(files, key=lambda item: newest_file_key(item.get("modifiedTime"), item.get("id")), default=None)
 
 
@@ -3170,15 +3169,14 @@ def indexed_item_id(manifest_entry):
 def google_drive_document_item_id(root_path, relative_path):
     """
     The id of the remote file that an edit or a deletion of this document may
-    change, "" if the manifest does not know the document. Raises while the
-    document in the index may come from another file than the local copy.
+    change. Raises if it is not certain which file the document in the index came
+    from, for example while a new version is downloaded but not indexed.
     """
-    entry = load_provider_sync_manifest(root_path)["files"].get(relative_path) or {}
-    item_id = indexed_item_id(entry)
-    if entry.get("index_pending") and not item_id:
-        raise RuntimeError(f"'{os.path.basename(relative_path)}' has a new version in Google Drive that is not in "
-                           "the index yet. Sync the index, then try again")
-    return str(item_id or "")
+    item_id = indexed_item_id(load_provider_sync_manifest(root_path)["files"].get(relative_path) or {})
+    if not item_id:
+        raise RuntimeError(f"The index is not up to date with '{os.path.basename(relative_path)}' in Google Drive. "
+                           "Sync the index, then try again")
+    return item_id
 
 
 def prune_empty_cloud_dirs(start_path, root_path):
@@ -3257,7 +3255,8 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
             if os.path.exists(local_path):
                 os.remove(local_path)
                 prune_empty_cloud_dirs(os.path.dirname(local_path), root_path)
-            manifest_files.pop(relative_path, None)
+            # The entry stays until the document is no longer in the index, see
+            # `finish_provider_index_update`.
             removed_local_files.append(relative_path)
 
         for remote_item in remote_files:
@@ -3320,11 +3319,14 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
 
 
 def finish_provider_index_update(provider_sync_result, failed_files):
-    """Downloaded files are in the index now, except the failed ones."""
+    """Downloaded files are in the index now, except the failed ones. Removed files are no longer in it."""
     root_path = (provider_sync_result or {}).get("local_root_path")
-    if not root_path or not provider_sync_result.get("downloaded_files"):
+    if not root_path or not (provider_sync_result.get("downloaded_files")
+                             or provider_sync_result.get("removed_local_files")):
         return
     manifest = load_provider_sync_manifest(root_path)
+    for relative_path in provider_sync_result.get("removed_local_files") or []:
+        manifest["files"].pop(relative_path, None)
     for relative_path in set(provider_sync_result["downloaded_files"]) - set(failed_files):
         entry = manifest["files"].get(relative_path)
         if isinstance(entry, dict) and entry.get("index_pending"):
@@ -3419,8 +3421,8 @@ def sync_cloud_provider_document_update(index_name, metadata, local_path):
     result = upload_provider_file_to_path(provider, connection, remote_file_path, local_path,
                                           content_type="application/pdf", synced_item_id=item_id)
     if result.get("remote_item_id") not in (None, item_id):
-        # The file was gone, or not known yet. Without a description of its version,
-        # the next sync downloads it again.
+        # The file was gone and has been created again. Without a description of its
+        # version, the next sync downloads it.
         manifest = load_provider_sync_manifest(root_path)
         manifest["files"][relative_path] = {"remote_item_id": result["remote_item_id"]}
         save_provider_sync_manifest(root_path, manifest)
@@ -3696,9 +3698,12 @@ def update_metadata_file_stat(metadata, stat_payload):
 
 
 
+CLOUD_DOCUMENT_ID_PREFIX = "cloud-"
+
+
 def make_cloud_document_id(index_name, relative_path):
     identity = f"cloud\0{validate_index_name(index_name)}\0{normalize_virtual_path(relative_path)}"
-    return "cloud-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    return CLOUD_DOCUMENT_ID_PREFIX + hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
 def default_document_metadata_payload():
@@ -10637,11 +10642,17 @@ class LiveIndex:
         self.searcher = index.open_dir(index_path).searcher()
         try:
             self.uploads = {}  # path -> document number
-            self.cloud = {}
+            self.cloud = {}  # id -> document number
             for docnum in self.searcher.reader().all_doc_ids():
-                path = self.searcher.stored_fields(docnum).get("path") or ""
-                group = self.cloud if cloud_root and path_within(cloud_root, path) else self.uploads
-                group[path] = docnum
+                document = self.searcher.stored_fields(docnum)
+                path = document.get("path") or ""
+                # The path alone does not tell: the cloud folder may have moved, or
+                # it contains links and is not available now.
+                if cloud_root and (document["id"].startswith(CLOUD_DOCUMENT_ID_PREFIX)
+                                   or path_within(cloud_root, path)):
+                    self.cloud[document["id"]] = docnum
+                else:
+                    self.uploads[path] = docnum
         except BaseException:
             self.close()
             raise
@@ -10677,6 +10688,12 @@ def remote_rebuild_obstacle(index_name):
     if not index_accepts_uploads(index_name, read_index_config(index_name)):
         return "Only indexes with uploaded PDFs can be rebuilt on a remote worker."
     return None
+
+
+def remote_rebuild_cloud_source(index_name):
+    """The settings that decide which documents of the live index are cloud documents."""
+    config = read_index_config(index_name)
+    return config["mode"], config["cloud"]["root_path"]
 
 
 def fail_remote_job_task(job, message):
@@ -11099,6 +11116,13 @@ def validate_remote_index(index_dir, summary, job, manifest):
                     or any(not isinstance(value, str) for value in stored.values())
                     or expected.get(stored["id"]) != (stored["title"], stored["path"])):
                 raise ValueError("The result index does not match its summary")
+            # Deletions and updates look a document up by its id.
+            try:
+                found = list(reader.postings("id", stored["id"]).all_ids())
+            except TermNotFound:
+                found = []
+            if found != [docnum]:
+                raise ValueError("The result index does not match its summary")
             seen.add(stored["id"])
         indexed_ids = {term.decode("utf-8") if isinstance(term, bytes) else term
                        for term in searcher.lexicon("id")}
@@ -11235,6 +11259,7 @@ def apply_remote_rebuild(job, worker_name):
         obstacle = remote_rebuild_obstacle(index_name)
         if obstacle:
             raise ValueError(obstacle.rstrip("."))
+        cloud_source = remote_rebuild_cloud_source(index_name)
         max_bytes = min(REMOTE_WORKER_MAX_UPLOAD_BYTES * 4,
                         max(0, shutil.disk_usage(staging).free - REMOTE_WORKER_MIN_FREE_BYTES))
         summary = extract_index_archive(os.path.join(staging, REMOTE_WORKER_RESULT_NAME),
@@ -11251,6 +11276,8 @@ def apply_remote_rebuild(job, worker_name):
             obstacle = remote_rebuild_obstacle(index_name)
             if not obstacle and not remote_worker_store.has_worker(job["claimed_by"]):
                 obstacle = "The worker was removed."
+            if not obstacle and remote_rebuild_cloud_source(index_name) != cloud_source:
+                obstacle = "The cloud settings of the index were changed meanwhile."
             if obstacle:
                 raise ValueError(obstacle.rstrip("."))
             install_index_files(new_index_dir, index_path, backup_path, create_index_schema())
@@ -11321,6 +11348,14 @@ def recover_remote_worker_jobs():
         elif job["state"] in ("uploaded", "applying"):
             remote_worker_store.settle_job(job["id"], "failed", "The server restarted while applying the result.")
             fail_remote_job_task(job, "Remote rebuild failed: the server restarted while applying the result.")
+        elif job["state"] in WORKER_JOB_STATES:
+            progress = job["progress"]
+            update_task_status(job["task_id"], REMOTE_TASK_RUNNING,
+                               message=f"A remote worker is rebuilding the index: "
+                                       f"{progress['done']}/{progress['total']} documents",
+                               index_name=job["index_name"],
+                               result={"action": "remote_rebuild", "job_id": job["id"],
+                                       "done": progress["done"], "total": progress["total"]})
         elif job["state"] == "queued":
             update_task_status(job["task_id"], REMOTE_TASK_WAITING, message="Waiting for a remote worker...",
                                index_name=job["index_name"],

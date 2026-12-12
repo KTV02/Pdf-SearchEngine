@@ -2549,6 +2549,8 @@ def test_api_cloud_provider_update_and_delete_use_remote_cloud_path(
     )
     local_pdf = tmp_path / "updated.pdf"
     write_text_pdf(local_pdf, "updated document")
+    root_path = backend_module.load_index_config("test_index")["cloud"]["root_path"]
+    backend_module.save_provider_sync_manifest(root_path, {"files": {"one/test.pdf": {"remote_item_id": "item"}}})
 
     update_result = backend_module.sync_cloud_provider_document_update(
         "test_index",
@@ -3851,7 +3853,7 @@ def drive_index(backend_module, monkeypatch):
 
         def refuses_changes(self):
             for change in (self.edit, self.delete):
-                with pytest.raises(RuntimeError, match="not in the index yet"):
+                with pytest.raises(RuntimeError, match="not up to date"):
                     change()
                 assert self.changes == []
 
@@ -3990,20 +3992,31 @@ def test_google_drive_does_not_change_a_file_that_replaced_the_synced_one(drive_
     assert drive_index.delete() == [("DELETE", "/files/replacement")]
 
 
-def test_google_drive_without_a_synced_id_needs_a_unique_name(drive_index):
-    drive_index.items = [drive_item("one"), drive_item("two")]
-    with pytest.raises(RuntimeError, match="several files"):
+def test_google_drive_changes_nothing_if_the_manifest_does_not_know_the_document(drive_index):
+    drive_index.items = [drive_item("one")]
+    drive_index.refuses_changes()
+
+
+def test_google_drive_interrupted_removal_does_not_hit_a_replacement(drive_index, backend_module, monkeypatch):
+    drive_index.items = [drive_item("old")]
+    drive_index.sync()
+    drive_index.items = []
+    with monkeypatch.context() as patch:  # The sync stops before the document leaves the index.
+        patch.setattr(backend_module, "finish_provider_index_update", lambda *_args: None)
+        assert drive_index.sync()["removed_local_files"] == ["a.pdf"]
+    drive_index.items = [drive_item("replacement")]
+    with pytest.raises(RuntimeError, match="replaced"):
         drive_index.delete()
-    assert drive_index.changes == []
-    drive_index.items.pop()
-    assert drive_index.delete() == [("DELETE", "/files/one")]
+    drive_index.sync(unreadable=["a.pdf"])
+    drive_index.refuses_changes()
+    drive_index.items = []
+    assert drive_index.sync()["removed_local_files"] == ["a.pdf"]
+    assert drive_index.sync()["removed_local_files"] == []
 
 
-@pytest.mark.parametrize("known", [True, False])
-def test_google_drive_file_created_again_by_an_edit_is_the_document(drive_index, known):
-    if known:
-        drive_index.items = [drive_item("old")]
-        drive_index.sync()
+def test_google_drive_file_created_again_by_an_edit_is_the_document(drive_index):
+    drive_index.items = [drive_item("old")]
+    drive_index.sync()
     drive_index.items = []
     assert drive_index.edit() == [("POST", "/files")]
     drive_index.items = [drive_item("new")]

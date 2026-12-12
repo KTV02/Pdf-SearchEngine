@@ -106,6 +106,7 @@ class RemoteWorkerStore:
         self.clock = clock
         self._lock = threading.RLock()
         self._live = {}  # worker id -> {"last_seen", "info"}, newer than the file
+        self._manifest = (None, None)  # job id and files of the last manifest read
         self._settled = {}  # job id -> final state that could not be saved yet
 
     # ---- persistence -------------------------------------------------------
@@ -142,6 +143,9 @@ class RemoteWorkerStore:
                 os.remove(temp_path)
             raise
         self._settled.clear()  # `_load` put them into `state`.
+        job = state["jobs"].get(self._manifest[0])
+        if job is None or job["state"] in FINISHED_JOB_STATES:
+            self._manifest = (None, None)
 
     def _manifest_path(self, job_id):
         if not re.fullmatch(r"[0-9a-f]{32}", job_id or ""):
@@ -313,8 +317,12 @@ class RemoteWorkerStore:
             return dict(job)
 
     def load_manifest(self, job_id):
-        with open(self._manifest_path(job_id), encoding="utf-8") as handle:
-            return json.load(handle)["files"]
+        """The files of a job. They never change, and every download needs them."""
+        with self._lock:
+            if self._manifest[0] != job_id:
+                with open(self._manifest_path(job_id), encoding="utf-8") as handle:
+                    self._manifest = (job_id, json.load(handle)["files"])
+            return self._manifest[1]
 
     def get_job(self, job_id):
         with self._lock:
@@ -612,7 +620,10 @@ def install_index_files(new_dir, live_dir, backup_dir, schema, lock_timeout=60):
             for target in moved:
                 os.remove(target)
             raise
-        clean_files(live_storage, WHOOSH_INDEX_NAME, generation, segments)
+        try:
+            clean_files(live_storage, WHOOSH_INDEX_NAME, generation, segments)
+        except Exception:  # The new index is live. The next commit cleans up.
+            logger.warning("Old index files could not be removed", exc_info=True)
     finally:
         lock.release()
 

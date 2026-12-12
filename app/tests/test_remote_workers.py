@@ -1374,3 +1374,129 @@ def test_result_that_cannot_be_queued_ends_the_job(remote, tmp_path, monkeypatch
     assert os.listdir(module.REMOTE_WORKER_STAGING_FOLDER) == []
     monkeypatch.setattr(module.task_queue, "enqueue", enqueue)
     assert rebuild(remote, tmp_path, client)["status"] == "done"
+
+
+def hybrid_index(remote, tmp_path, monkeypatch, cloud_root):
+    module = remote.module
+    write_text_pdf(index_folder(tmp_path) / "local.pdf", "Lokal gemeinsam")
+    module.add_to_index("test_index", str(index_folder(tmp_path) / "local.pdf"), "local.pdf")
+    monkeypatch.setattr(module, "validate_index_config_for_save", lambda _config: None)
+
+    def use(root):
+        module.save_index_config("test_index", {"mode": "hybrid", "cloud": {
+            "provider": "mounted_folder", "root_path": str(root), "sync_enabled": False}}, validate=False)
+
+    use(cloud_root)
+    module.run_cloud_sync_task("test_index", "first-sync", "test")
+    assert found_titles(remote, "gemeinsam") == ["cloud.pdf", "local.pdf"]
+    return use
+
+
+@pytest.mark.parametrize("change", ["link is gone", "other folder"])
+def test_cloud_documents_stay_if_their_path_is_outside_the_cloud_folder_now(remote, tmp_path, monkeypatch, change):
+    from remote_worker import run_job
+
+    target, cloud_root = tmp_path / "volume", tmp_path / "link"
+    write_text_pdf(target / "cloud.pdf", "Wolke gemeinsam")
+    cloud_root.symlink_to(target)
+    use = hybrid_index(remote, tmp_path, monkeypatch, cloud_root)
+    _, client = remote.add_worker()
+    started = remote.start_rebuild()
+    with remote.module.task_queue.get_lock("test_index"):
+        run_job(client, claim(client), str(tmp_path / "cache"), processes=1)
+        if change == "link is gone":
+            cloud_root.unlink()
+            target.rename(tmp_path / "offline")
+        else:
+            use(tmp_path / "not-there")
+    task = remote.wait_for_task(started["task_id"])
+    assert (task["status"], task["result"]["document_count"]) == ("done", 2)
+    # The sync afterwards fails, so it does not bring them back.
+    assert remote.wait_for_task(task["result"]["cloud_sync_task_id"])["status"] == "failed"
+    assert found_titles(remote, "gemeinsam") == ["cloud.pdf", "local.pdf"]
+
+
+def test_settings_changed_while_a_result_is_applied_stop_it(remote, tmp_path, monkeypatch):
+    module = remote.module
+    cloud_root = tmp_path / "cloud"
+    write_text_pdf(cloud_root / "cloud.pdf", "Wolke gemeinsam")
+    use = hybrid_index(remote, tmp_path, monkeypatch, cloud_root)
+    apply_changes = module.apply_remote_changes
+
+    def change_settings(*args):
+        result = apply_changes(*args)
+        use(tmp_path / "other")
+        return result
+
+    monkeypatch.setattr(module, "apply_remote_changes", change_settings)
+    _, client = remote.add_worker()
+    task = rebuild(remote, tmp_path, client)
+    assert (task["status"], "cloud settings" in task["message"]) == ("failed", True)
+    assert found_titles(remote, "gemeinsam") == ["cloud.pdf", "local.pdf"]
+
+
+def test_result_whose_ids_point_to_other_documents_is_refused(remote, tmp_path, monkeypatch):
+    """Deleting one document would remove the other one."""
+    from whoosh.fields import ID, Schema, TEXT
+    import remote_worker
+
+    for name, text in (("a.pdf", "Alpha"), ("b.pdf", "Beta")):
+        write_text_pdf(index_folder(tmp_path) / name, text)
+    original = remote_worker.build_index
+
+    def swapped(job, local_paths, index_dir, processes, report):
+        documents, failed = original(job, local_paths, index_dir, processes, report)
+        ix = remote_worker.index.open_dir(index_dir)
+        with ix.searcher() as searcher:
+            stored = list(searcher.documents())
+        ix.close()
+        other = {stored[0]["id"]: stored[1]["id"], stored[1]["id"]: stored[0]["id"]}
+        writer = remote_worker.index.create_in(index_dir, ix.schema).writer()
+        for document in stored:
+            # Indexed under the id of the other document, stored with its own.
+            writer.add_document(**dict(document, id=other[document["id"]], _stored_id=document["id"]))
+        writer.commit()
+        return documents, failed
+
+    monkeypatch.setattr(remote_worker, "build_index", swapped)
+    _, client = remote.add_worker()
+    task = rebuild(remote, tmp_path, client)
+    assert (task["status"], "does not match its summary" in task["message"]) == ("failed", True)
+    assert indexed_titles(remote.module) == []
+
+
+def test_restart_shows_the_task_of_a_running_worker(remote, tmp_path):
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    _, client = remote.add_worker()
+    started = remote.start_rebuild()
+    job = claim(client)
+    client.job_request(job, "POST", "progress", json={"phase": "optimizing", "done": 1, "total": 1})
+    remote.module.task_status.clear()
+    remote.module.recover_remote_worker_jobs_on_startup()
+    task = remote.module.task_status[started["task_id"]]
+    assert (task["status"], "1/1" in task["message"]) == ("remote", True)
+
+
+def test_old_files_that_cannot_be_removed_do_not_fail_the_installation(remote, tmp_path, monkeypatch):
+    import remote_workers
+
+    def broken(*_args):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(remote_workers, "clean_files", broken)
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    _, client = remote.add_worker()
+    assert rebuild(remote, tmp_path, client)["status"] == "done"
+    assert found_titles(remote, "Alpha") == ["a.pdf"]
+
+
+def test_manifest_is_read_once_per_job(tmp_path):
+    from remote_workers import RemoteWorkerStore
+
+    store = RemoteWorkerStore(str(tmp_path / "workers.json"), str(tmp_path / "jobs"))
+    first, second = (store.create_job(name, "task", [{"n": 0, "name": name}]) for name in ("one", "two"))
+    assert store.load_manifest(first["id"]) is store.load_manifest(first["id"])
+    assert store.load_manifest(second["id"])[0]["name"] == "two"
+    assert store.load_manifest(first["id"])[0]["name"] == "one"
+    store.finish_job(first["id"], "done")
+    assert store._manifest == (None, None)
