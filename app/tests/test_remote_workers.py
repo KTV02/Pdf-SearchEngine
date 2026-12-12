@@ -657,20 +657,23 @@ def test_worker_that_lost_its_job_cannot_deliver(remote, tmp_path, monkeypatch):
     started = remote.start_rebuild()
     job = claim(slow)
     store = remote.module.remote_worker_store
-    update_job = store.update_job
+    unchanged = store.unchanged
     taken_over = []
 
-    def update_after_reassignment(job_id, **fields):
-        if fields.get("state") == "uploaded" and not taken_over:
+    def reassigned_before(job_id, states, lease=None):
+        # With the upload complete, and before the server decides whether to accept it.
+        if os.path.isdir(remote.module.REMOTE_WORKER_STAGING_FOLDER) and not taken_over and any(
+                name.startswith("upload-") for name in os.listdir(remote.module.REMOTE_WORKER_STAGING_FOLDER)):
             # The claim expires at the last moment, and another worker takes the job.
             clock = store.clock
             store.clock = lambda: clock() + remote_workers.JOB_WORKER_TIMEOUT_SECONDS + 1
             store.expire_stale_jobs()
             store.clock = clock
-            taken_over.append(claim(other))
-        return update_job(job_id, **fields)
+            taken_over.append(None)
+            taken_over[0] = claim(other)
+        return unchanged(job_id, states, lease)
 
-    monkeypatch.setattr(store, "update_job", update_after_reassignment)
+    monkeypatch.setattr(store, "unchanged", reassigned_before)
     with pytest.raises(JobCancelled):
         run_job(slow, job, str(tmp_path / "cache"), processes=1)
     assert taken_over[0]["id"] == job["id"]
@@ -871,28 +874,104 @@ def test_rebuild_of_an_unreadable_index_needs_all_files(remote, tmp_path, monkey
     assert indexed_titles(module) == ["a.pdf"]
 
 
-def test_settings_cannot_change_while_the_index_goes_live(remote, tmp_path, monkeypatch):
+@pytest.mark.parametrize("change", ["settings", "worker"])
+def test_nothing_the_last_check_covers_changes_while_the_index_goes_live(remote, tmp_path, monkeypatch, change):
     module = remote.module
     write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    worker, client = remote.add_worker()
     install = module.install_index_files
-    saved_during_install = []
+    seen, threads = [], []
 
-    def install_with_config_change(*args):
-        change = threading.Thread(
-            target=lambda: module.save_index_config("test_index", {"mode": "cloud"}, validate=False))
-        change.start()
-        change.join(0.5)
-        saved_during_install.append(module.load_index_config("test_index")["mode"])
+    def change_it():
+        if change == "settings":
+            module.save_index_config("test_index", {"mode": "cloud"}, validate=False)
+        else:
+            path = f"/admin/remote-workers/{worker['id']}"
+            assert module.app.test_client().delete(path, headers=BYPASS_HEADERS).status_code == 200
+
+    def install_with_change(*args):
+        threads.append(threading.Thread(target=change_it))
+        threads[0].start()
+        threads[0].join(0.5)
+        seen.append((module.load_index_config("test_index")["mode"],
+                     module.remote_worker_store.has_worker(worker["id"])))
         install(*args)
-        changes.append(change)
 
-    changes = []
-    monkeypatch.setattr(module, "install_index_files", install_with_config_change)
-    _, client = remote.add_worker()
+    monkeypatch.setattr(module, "install_index_files", install_with_change)
     assert rebuild(remote, tmp_path, client)["status"] == "done"
-    changes[0].join(5)
-    assert saved_during_install == ["standalone"]
-    assert module.load_index_config("test_index")["mode"] == "cloud"
+    threads[0].join(5)
+    assert seen == [("standalone", True)]
+    if change == "settings":
+        assert module.load_index_config("test_index")["mode"] == "cloud"
+    else:
+        assert not module.remote_worker_store.has_worker(worker["id"])
+
+
+@pytest.mark.parametrize("state", ["claimed", "building", "uploaded"])
+def test_task_of_a_removed_worker_stays_failed(remote, tmp_path, monkeypatch, state):
+    """The worker is removed right after the job changed, before the request has ended."""
+    from remote_worker import JobCancelled, run_job
+
+    module = remote.module
+    store = module.remote_worker_store
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    worker, client = remote.add_worker()
+    started = remote.start_rebuild()
+    threads = []
+
+    def remove_worker():
+        path = f"/admin/remote-workers/{worker['id']}"
+        assert module.app.test_client().delete(path, headers=BYPASS_HEADERS).status_code == 200
+
+    def then_remove(method):
+        def wrapper(*args, **kwargs):
+            result = method(*args, **kwargs)
+            changed = state == "claimed" if method.__name__ == "claim_job" else kwargs.get("state") == state
+            if changed and not threads:
+                threads.append(threading.Thread(target=remove_worker))
+                threads[0].start()
+                threads[0].join(0.5)  # Does not end while the request holds the lock.
+            return result
+        return wrapper
+
+    monkeypatch.setattr(store, "claim_job", then_remove(store.claim_job))
+    monkeypatch.setattr(store, "update_job", then_remove(store.update_job))
+    with module.task_queue.get_lock("test_index"):
+        try:
+            run_job(client, claim(client), str(tmp_path / "cache"), processes=1)
+        except (JobCancelled, RuntimeError):
+            pass
+        threads[0].join(5)
+    module.task_queue._ensure_queue("test_index")
+    module.task_queue.queues["test_index"].join()
+    task = module.task_status[started["task_id"]]
+    assert (task["status"], "removed" in task["message"]) == ("failed", True)
+    assert store.get_job(started["job"]["id"])["state"] == "failed"
+    assert indexed_titles(module) == []
+    assert not os.path.exists(os.path.join(module.REMOTE_WORKER_STAGING_FOLDER, started["job"]["id"]))
+
+
+def test_result_that_waits_for_other_work_does_not_hold_up_a_deploy(remote, tmp_path):
+    from remote_worker import run_job
+
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    _, client = remote.add_worker()
+    started = remote.start_rebuild()
+    with remote.module.task_queue.get_lock("test_index"):
+        run_job(client, claim(client), str(tmp_path / "cache"), processes=1)
+        assert remote.module.task_status[started["task_id"]]["status"] == "waiting"
+    assert remote.wait_for_task(started["task_id"])["status"] == "done"
+
+
+def test_startup_removes_files_of_finished_jobs(remote):
+    module = remote.module
+    _, client = remote.add_worker()
+    started = remote.start_rebuild()
+    remote.app_client.post(f"/admin/remote-workers/jobs/{started['job']['id']}/cancel", headers=BYPASS_HEADERS)
+    for name in (started["job"]["id"], "0" * 32, "previous"):
+        os.makedirs(os.path.join(module.REMOTE_WORKER_STAGING_FOLDER, name))
+    module.recover_remote_worker_jobs_on_startup()
+    assert os.listdir(module.REMOTE_WORKER_STAGING_FOLDER) == ["previous"]
 
 
 @pytest.mark.parametrize("moment", ["uploaded", "applying"])

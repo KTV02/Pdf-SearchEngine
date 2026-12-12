@@ -10,6 +10,7 @@ Whoosh index. The server validates the upload and swaps it in.
 
 This module holds no Flask code; `app.py` wires the HTTP routes.
 """
+import contextlib
 import hashlib
 import hmac
 import json
@@ -357,6 +358,17 @@ class RemoteWorkerStore:
                 self._prune(state)
                 self._save(state)
             return (dict(job) if job else None), failed
+
+    @contextlib.contextmanager
+    def unchanged(self, job_id, states, lease=None):
+        """
+        Yields the job if it is in one of `states` (and held through `lease`), else
+        None. No other thread can change any job meanwhile, so keep it short.
+        """
+        with self._lock:
+            job = self.get_job(job_id)
+            matches = job and job["state"] in states and (lease is None or job.get("lease") == lease)
+            yield job if matches else None
 
     def job_for_worker(self, job_id, worker_id, lease):
         """The job if this worker holds it through this claim, else None."""

@@ -1761,6 +1761,7 @@ def complete_dropbox_login(state, code=None, error=None, error_description=None)
 
 
 cloud_token_refresh_locks = defaultdict(threading.Lock)
+cloud_token_refresh_failures = {}  # connection id -> (time, message)
 
 
 def cloud_access_token(connection):
@@ -1775,7 +1776,7 @@ def cloud_token_is_fresh(connection):
 def one_token_refresh_at_a_time(refresh):
     """
     Several syncs can share a connection. Only one of them renews its token; the
-    others wait and use the new one.
+    others wait and use the new one, or fail with it.
     """
     @wraps(refresh)
     def wrapper(connection, force=False):
@@ -1785,7 +1786,9 @@ def one_token_refresh_at_a_time(refresh):
         ):
             return refresh(connection, force=force)
 
-        lock = cloud_token_refresh_locks[str(connection.get("id"))]
+        connection_id = str(connection.get("id"))
+        lock = cloud_token_refresh_locks[connection_id]
+        waiting_since = time.monotonic()
         # A sync may hold the lock for minutes while the provider is unavailable.
         if not lock.acquire(timeout=CLOUD_RETRY_MAX_WAIT_IN_REQUEST_SECONDS if has_request_context() else -1):
             raise RuntimeError("The cloud login is being renewed, which is temporarily delayed. Try again later.")
@@ -1793,7 +1796,13 @@ def one_token_refresh_at_a_time(refresh):
             stored = get_cloud_connection(connection.get("id"))
             if stored and cloud_access_token(stored) != cloud_access_token(connection):
                 connection, force = stored, False
-            return refresh(connection, force=force)
+            elif cloud_token_refresh_failures.get(connection_id, (0, ""))[0] > waiting_since:
+                raise RuntimeError(cloud_token_refresh_failures[connection_id][1])
+            try:
+                return refresh(connection, force=force)
+            except (RuntimeError, requests.RequestException) as error:
+                cloud_token_refresh_failures[connection_id] = (time.monotonic(), str(error))
+                raise
         finally:
             lock.release()
     return wrapper
@@ -3135,17 +3144,22 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
     os.makedirs(root_path, exist_ok=True)
 
     remote_files = list_remote_files(connection, remote_root_path)
+    # Google Drive allows several files with the same name in a folder: take the newest.
     remote_by_relative_path = {
         item["relative_path"]: item
-        for item in remote_files
+        for item in sorted(remote_files, key=lambda item: str(item.get("last_modified_at") or ""))
     }
     manifest = load_provider_sync_manifest(root_path)
     manifest_files = manifest["files"]
-    failing = manifest["failing"] = [path for path in manifest["failing"] if path in remote_by_relative_path]
+    failing = manifest["failing"] = dict.fromkeys(
+        path for path in manifest["failing"] if path in remote_by_relative_path)
     # Files that failed go last, the latest attempt at the very end. So files that
     # always fail cannot keep the others waiting.
     retry_order = {relative_path: position for position, relative_path in enumerate(failing)}
-    remote_files.sort(key=lambda item: retry_order.get(item["relative_path"], -1))
+    remote_files = sorted(
+        remote_by_relative_path.values(),
+        key=lambda item: (retry_order.get(item["relative_path"], -1), item["relative_path"].lower()),
+    )
 
     downloaded_files = []
     removed_local_files = []
@@ -3185,9 +3199,8 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
                 download_remote_file(connection, remote_item, local_path)
             except (RuntimeError, requests.RequestException) as error:
                 logger.warning("Failed to download a cloud file: %s", error)
-                if relative_path in retry_order:
-                    failing.remove(relative_path)
-                failing.append(relative_path)
+                failing.pop(relative_path, None)
+                failing[relative_path] = None
                 failed_downloads.append({"file": relative_path, "error": str(error)})
                 # One broken file must not stop the others, but a broken connection must.
                 if not getattr(error, "concerns_one_item", False):
@@ -3196,8 +3209,7 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
                         connection_error = str(error)
                 continue
             consecutive_failures = 0
-            if relative_path in retry_order:
-                failing.remove(relative_path)
+            failing.pop(relative_path, None)
             manifest_files[relative_path] = {"index_pending": {
                 "remote_item_id": remote_item.get("remote_item_id"),
                 "remote_path": remote_item.get("remote_path"),
@@ -3430,9 +3442,10 @@ def validate_index_config_for_save(config):
             raise ValueError("Cloud preview folder must be inside the configured cloud root")
 
 
-# Held while a remote rebuild goes live and while index settings are written, so the
-# settings cannot change between the last check and the switch.
-index_publication_locks = defaultdict(threading.Lock)
+# Held while a remote rebuild goes live, while index settings are written and while a
+# remote worker is removed: neither can happen between the last check and the switch.
+# Take it before the lock of `remote_worker_store`.
+index_publication_lock = threading.Lock()
 
 
 def save_index_config(index_name, requested_config, validate=True):
@@ -3456,7 +3469,7 @@ def save_index_config(index_name, requested_config, validate=True):
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(normalized, f, indent=4)
-        with index_publication_locks[index_name]:
+        with index_publication_lock:
             os.replace(temp_path, get_index_config_path(index_name))
     finally:
         if os.path.exists(temp_path):
@@ -4313,6 +4326,12 @@ def clear_paused_indexing_task(task_id):
             save_coordinator_state_file(raw_state)
 
 
+def release_paused_indexing_task(task_id, pause_state):
+    """The task runs again. Some stay saved until they end, so a restart continues them."""
+    if not (pause_state or {}).get("keep_until_finished"):
+        clear_paused_indexing_task(task_id)
+
+
 def list_paused_indexing_tasks(index_name=None):
     raw_state = load_coordinator_state_file()
     paused_tasks = raw_state.get("paused_tasks", {})
@@ -4471,7 +4490,7 @@ def await_coordinator_job_api(
 
         if not status.get("restricted"):
             if was_blocked:
-                clear_paused_indexing_task(task_id)
+                release_paused_indexing_task(task_id, pause_state)
                 notify_coordinator(
                     "task_resumed",
                     index_name,
@@ -4556,7 +4575,7 @@ def await_coordinator_open(
         result_payload["coordinator"] = public_status
         if not status.get("restricted"):
             if was_blocked:
-                clear_paused_indexing_task(task_id)
+                release_paused_indexing_task(task_id, pause_state)
                 notify_coordinator(
                     "task_resumed",
                     index_name,
@@ -7167,14 +7186,9 @@ class CloudSyncInterrupted(RuntimeError):
         self.result = result
 
 
-def save_cloud_sync_checkpoint(index_name, task_id, reason):
-    """Until this is cleared, a restart continues the sync."""
-    save_paused_indexing_task(task_id, {
-        "job_type": "cloud_sync",
-        "phase": "running",
-        "index_name": index_name,
-        "reason": reason,
-    })
+def interrupted_cloud_result(error):
+    """What a task with a cloud sync as its last step reports if the sync was interrupted."""
+    return {"cloud_sync": error.result} if isinstance(error, CloudSyncInterrupted) else None
 
 
 def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordinator=True):
@@ -7279,10 +7293,10 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                 "reason": reason,
                 "current_file": current_relative_path,
                 "remaining_files": remaining_files,
+                "keep_until_finished": True,
             },
             result_updates=result_updates,
         )
-        save_cloud_sync_checkpoint(index_name, task_id, reason)  # The coordinator cleared it.
         cloud_index_coordinator_started = True
         update_task_status(
             task_id,
@@ -7418,7 +7432,7 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                 for item in cloud_files[position + 1:]
             ]
             if cloud_index_coordinator_started or not manage_coordinator:
-                paused, _ = pause_indexing_batch(
+                pause_indexing_batch(
                     index_name,
                     task_id,
                     CLOUD_INDEX_JOB_TYPE,
@@ -7430,10 +7444,10 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                         "index_name": index_name,
                         "reason": reason,
                         "remaining_files": remaining_files,
+                        # A rebuild or verification saves its own state.
+                        "keep_until_finished": manage_coordinator,
                     },
                 )
-                if paused and manage_coordinator:
-                    save_cloud_sync_checkpoint(index_name, task_id, reason)
 
         if writer:
             writer.commit()
@@ -7505,7 +7519,13 @@ def queue_cloud_sync_task(index_name, reason="scheduled"):
 
 def run_cloud_sync_task(index_name, task_id, reason="scheduled"):
     try:
-        save_cloud_sync_checkpoint(index_name, task_id, reason)
+        # Until this is cleared, a restart continues the sync.
+        save_paused_indexing_task(task_id, {
+            "job_type": "cloud_sync",
+            "phase": "running",
+            "index_name": index_name,
+            "reason": reason,
+        })
         update_task_status(task_id, CLOUD_DOWNLOAD_TASK_STATUS, message="Syncing cloud folder...", result={
             "reason": reason
         }, index_name=index_name)
@@ -9310,7 +9330,7 @@ def perform_maintenance_task(index_name, action, task_id):
             })
     except Exception as e:
         logger.error(f"💥 Error during index maintenance: {e}", exc_info=True)
-        update_task_status(task_id, "failed", message=str(e),index_name=index_name)
+        update_task_status(task_id, "failed", message=str(e), result=interrupted_cloud_result(e), index_name=index_name)
         notify_coordinator("task_failed", index_name, task_id, f"maintenance_{action}", {
             "action": action,
             "error": str(e),
@@ -9466,7 +9486,8 @@ def run_verify_index_task(index_name, task_id):
         })
     except Exception as e:
         logger.error(f"💥 Error during verify-index task for {index_name}: {e}", exc_info=True)
-        update_task_status(task_id, "failed", message=f"Verification failed: {e}",index_name=index_name)
+        update_task_status(task_id, "failed", message=f"Verification failed: {e}", result=interrupted_cloud_result(e),
+                           index_name=index_name)
         notify_coordinator("task_failed", index_name, task_id, "verify_index", {"error": str(e)})
 
 
@@ -10345,7 +10366,7 @@ def resume_paused_indexing_task(task_id, state):
     job_type = state.get("job_type")
     if not index_name or not job_type:
         return False
-    if job_type == "cloud_sync" and index_name not in discover_indices():
+    if job_type in {"cloud_sync", CLOUD_INDEX_JOB_TYPE} and index_name not in discover_indices():
         clear_paused_indexing_task(task_id)
         return False
 
@@ -10541,16 +10562,29 @@ def fail_remote_job_task(job, message):
                        result={"action": "remote_rebuild", "job_id": job["id"]})
 
 
+def report_remote_job(job, job_states, status, message, **result):
+    """
+    Update the task of a job, unless the job has changed in the meantime. So a job
+    that was cancelled or failed cannot appear as active again.
+    """
+    with remote_worker_store.unchanged(job["id"], job_states, job.get("lease")) as current:
+        if current:
+            update_task_status(job["task_id"], status, message=message, index_name=job["index_name"],
+                               result={"action": "remote_rebuild", "job_id": job["id"], **result})
+
+
+def remove_remote_job_files(job_id):
+    shutil.rmtree(os.path.join(REMOTE_WORKER_STAGING_FOLDER, job_id), ignore_errors=True)
+
+
 def expire_remote_worker_jobs():
     for job in remote_worker_store.expire_stale_jobs():
         if job["state"] == "failed":
             fail_remote_job_task(job, f"Remote rebuild failed: {job['error']} The index is unchanged.")
         else:
-            update_task_status(job["task_id"], REMOTE_TASK_WAITING,
-                               message=f"{job['error']} Waiting for a remote worker to start again...",
-                               index_name=job["index_name"],
-                               result={"action": "remote_rebuild", "job_id": job["id"],
-                                       "file_count": job["file_count"]})
+            report_remote_job(job, ("queued",), REMOTE_TASK_WAITING,
+                              f"{job['error']} Waiting for a remote worker to start again...",
+                              file_count=job["file_count"])
 
 
 def remote_worker_error(error):
@@ -10601,10 +10635,13 @@ def admin_create_remote_worker():
 def admin_delete_remote_worker(worker_id):
     try:
         ensure_admin_access()
-        deleted, failed_jobs = remote_worker_store.delete_worker(worker_id)
+        # If a result of this worker is going live right now, this waits until it is.
+        with index_publication_lock:
+            deleted, failed_jobs = remote_worker_store.delete_worker(worker_id)
         if not deleted:
             raise KeyError("Unknown worker")
         for job in failed_jobs:
+            remove_remote_job_files(job["id"])
             fail_remote_job_task(job, "Remote rebuild failed: the worker was removed. The index is unchanged.")
         logger.info("Remote worker %s was removed.", worker_id)
         return jsonify({"deleted": worker_id})
@@ -10638,8 +10675,7 @@ def admin_create_remote_rebuild():
         waiting = "Waiting for a remote worker"
         if worker_id and not remote_worker_store.worker_online(worker_id):
             waiting += " (it is offline right now; the job starts when it reports in)"
-        update_task_status(task_id, REMOTE_TASK_WAITING, message=f"{waiting}...", index_name=index_name,
-                           result={"action": "remote_rebuild", "job_id": job["id"], "file_count": len(files)})
+        report_remote_job(job, ("queued",), REMOTE_TASK_WAITING, f"{waiting}...", file_count=len(files))
         logger.info("Remote rebuild of '%s' queued as job %s (%d files).", index_name, job["id"], len(files))
         return jsonify({"job": public_remote_job(job), "task_id": task_id}), 202
     except Exception as error:
@@ -10737,11 +10773,9 @@ def remote_worker_claim_job():
             if not fail_obsolete_remote_job(job):
                 break
         files = remote_worker_store.load_manifest(job["id"])
-        update_task_status(job["task_id"], REMOTE_TASK_RUNNING,
-                           message=f"Remote worker '{worker['name']}' is rebuilding the index...",
-                           index_name=job["index_name"],
-                           result={"action": "remote_rebuild", "job_id": job["id"], "worker": worker["name"],
-                                   "file_count": len(files)})
+        report_remote_job(job, WORKER_JOB_STATES, REMOTE_TASK_RUNNING,
+                          f"Remote worker '{worker['name']}' is rebuilding the index...",
+                          worker=worker["name"], file_count=len(files))
         logger.info("Remote worker '%s' claimed job %s.", worker["name"], job["id"])
         return jsonify({"job": {
             "id": job["id"],
@@ -10804,11 +10838,9 @@ def remote_worker_progress(job_id):
                                           progress={"done": done, "total": total, "phase": phase,
                                                     "updated_at": time.time()}) is None:
             return remote_job_lost()
-        update_task_status(job["task_id"], REMOTE_TASK_RUNNING,
-                           message=f"Remote worker '{worker['name']}': {phase} {done}/{total} documents",
-                           index_name=job["index_name"],
-                           result={"action": "remote_rebuild", "job_id": job_id, "worker": worker["name"],
-                                   "done": done, "total": total})
+        report_remote_job(job, WORKER_JOB_STATES, REMOTE_TASK_RUNNING,
+                          f"Remote worker '{worker['name']}': {phase} {done}/{total} documents",
+                          worker=worker["name"], done=done, total=total)
         return jsonify({"ok": True})
     except Exception as error:
         return remote_worker_error(error)
@@ -10828,6 +10860,17 @@ def remote_worker_fail(job_id):
         return jsonify({"ok": True})
     except Exception as error:
         return remote_worker_error(error)
+
+
+def queue_remote_result(job, worker_name):
+    """
+    Until its turn comes, the result waits on the disk and survives a restart. So the
+    task does not count as running yet, and a deploy need not wait for it.
+    """
+    update_task_status(job["task_id"], REMOTE_TASK_WAITING, message="The new index is ready. Waiting to apply it...",
+                       index_name=job["index_name"],
+                       result={"action": "remote_rebuild", "job_id": job["id"], "worker": worker_name})
+    task_queue.enqueue(job["index_name"], apply_remote_rebuild, job["id"], worker_name)
 
 
 @app.route("/worker/jobs/<job_id>/result", methods=["PUT"])
@@ -10860,26 +10903,20 @@ def remote_worker_upload_result(job_id):
             if received != length:
                 # 503: the worker sends the result again.
                 return jsonify({"error": "The upload was incomplete"}), 503
-            if remote_worker_store.update_job(job_id, expected_states=WORKER_JOB_STATES, expected_lease=job["lease"],
-                                              state="uploaded", worker_name=worker["name"]) is None:
-                return remote_job_lost()
-            try:
+            # In one step: an uploaded job always has its file, and it is either
+            # accepted as a whole or not at all.
+            with remote_worker_store.unchanged(job_id, WORKER_JOB_STATES, job["lease"]) as current:
+                if not current:
+                    return remote_job_lost()
+                remove_remote_job_files(job_id)
                 staging = os.path.join(REMOTE_WORKER_STAGING_FOLDER, job_id)
-                shutil.rmtree(staging, ignore_errors=True)
                 os.makedirs(staging)
                 os.replace(upload_path, os.path.join(staging, REMOTE_WORKER_RESULT_NAME))
-            except OSError as error:
-                remote_worker_store.finish_job(job_id, "failed", str(error))
-                fail_remote_job_task(job, f"Remote rebuild failed: {error}. The index is unchanged.")
-                raise
+                remote_worker_store.update_job(job_id, state="uploaded", worker_name=worker["name"])
+                queue_remote_result(job, worker["name"])
         finally:
             if os.path.exists(upload_path):
                 os.remove(upload_path)
-        update_task_status(job["task_id"], "processing",
-                           message=f"Remote worker '{worker['name']}' finished. Applying the new index...",
-                           index_name=job["index_name"],
-                           result={"action": "remote_rebuild", "job_id": job_id, "worker": worker["name"]})
-        task_queue.enqueue(job["index_name"], apply_remote_rebuild, job_id, worker["name"])
         return jsonify({"ok": True}), 202
     except Exception as error:
         return remote_worker_error(error)
@@ -11041,11 +11078,13 @@ def apply_remote_rebuild(job_id, worker_name):
     staging = os.path.join(REMOTE_WORKER_STAGING_FOLDER, job_id)
     job = remote_worker_store.update_job(job_id, expected_states=("uploaded",), state="applying")
     if job is None:  # The worker was removed.
-        shutil.rmtree(staging, ignore_errors=True)
+        remove_remote_job_files(job_id)
         return
     index_name, task_id = job["index_name"], job["task_id"]
     index_path = os.path.join(INDEX_FOLDER, index_name)
     installed = False
+    update_task_status(task_id, "processing", message="Applying the new index...", index_name=index_name,
+                       result={"action": "remote_rebuild", "job_id": job_id, "worker": worker_name})
     try:
         obstacle = remote_rebuild_obstacle(index_name)
         if obstacle:
@@ -11061,7 +11100,7 @@ def apply_remote_rebuild(job_id, worker_name):
         with ix.searcher() as searcher:
             document_count = searcher.doc_count()
         backup_path = os.path.join(REMOTE_WORKER_STAGING_FOLDER, "previous", index_name)
-        with index_publication_locks[index_name]:
+        with index_publication_lock:
             # The settings may have changed until now, but not before the index is live.
             obstacle = remote_rebuild_obstacle(index_name)
             if not obstacle and not remote_worker_store.has_worker(job["claimed_by"]):
@@ -11101,7 +11140,7 @@ def apply_remote_rebuild(job_id, worker_name):
             message = f"Remote rebuild could not be applied: {error}. The index is unchanged."
         fail_remote_job_task(job, message)
     finally:
-        shutil.rmtree(staging, ignore_errors=True)
+        remove_remote_job_files(job_id)
 
 
 def recover_remote_worker_jobs_on_startup():
@@ -11111,18 +11150,15 @@ def recover_remote_worker_jobs_on_startup():
     and again. The live index is complete in either case.
     """
     try:
-        jobs = remote_worker_store.list_jobs()
-        for job in jobs:
+        keep = {"previous"}
+        for job in remote_worker_store.list_jobs():
             staging = os.path.join(REMOTE_WORKER_STAGING_FOLDER, job["id"])
             if job["state"] == "uploaded" and os.path.isfile(os.path.join(staging, REMOTE_WORKER_RESULT_NAME)):
-                update_task_status(job["task_id"], "processing", message="Applying the new index...",
-                                   index_name=job["index_name"],
-                                   result={"action": "remote_rebuild", "job_id": job["id"]})
-                task_queue.enqueue(job["index_name"], apply_remote_rebuild, job["id"], job.get("worker_name") or "")
+                keep.add(job["id"])
+                queue_remote_result(job, job.get("worker_name") or "")
             elif job["state"] in ("uploaded", "applying"):
                 remote_worker_store.finish_job(job["id"], "failed", "The server restarted while applying the result.")
                 fail_remote_job_task(job, "Remote rebuild failed: the server restarted while applying the result.")
-                shutil.rmtree(staging, ignore_errors=True)
             elif job["state"] == "queued":
                 update_task_status(job["task_id"], REMOTE_TASK_WAITING, message="Waiting for a remote worker...",
                                    index_name=job["index_name"],
@@ -11132,6 +11168,8 @@ def recover_remote_worker_jobs_on_startup():
             for name in os.listdir(REMOTE_WORKER_STAGING_FOLDER):
                 if name.startswith("upload-"):
                     os.remove(os.path.join(REMOTE_WORKER_STAGING_FOLDER, name))
+                elif name not in keep:
+                    remove_remote_job_files(name)
     except Exception:
         logger.warning("Unable to recover remote worker jobs", exc_info=True)
 
