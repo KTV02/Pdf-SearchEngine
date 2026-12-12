@@ -39,7 +39,8 @@ from whoosh import index
 
 from indexing import INDEX_FORMAT_VERSION, build_index_document, create_index_schema
 from remote_workers import (
-    WORKER_HEARTBEAT_SECONDS, WORKER_LEASE_HEADER, WORKER_PROTOCOL_VERSION, write_index_archive,
+    WORKER_HEARTBEAT_SECONDS, WORKER_LEASE_HEADER, WORKER_PROTOCOL_VERSION, manifest_entry_key,
+    write_index_archive,
 )
 
 logger = logging.getLogger("remote_worker")
@@ -188,7 +189,7 @@ def index_cache_dir(cache_dir, index_name):
 
 
 def cache_path(cache_dir, index_name, entry):
-    key = hashlib.sha256(f"{entry['name']}\0{entry['size']}\0{entry['mtime_ns']}".encode()).hexdigest()
+    key = hashlib.sha256("\0".join(str(part) for part in manifest_entry_key(entry)).encode()).hexdigest()
     return os.path.join(index_cache_dir(cache_dir, index_name), f"{key}.pdf")
 
 

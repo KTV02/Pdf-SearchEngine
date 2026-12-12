@@ -334,37 +334,36 @@ class RemoteWorkerStore:
             job.update(state="queued", claimed_by=None, claimed_at=None, lease=None, error=reason,
                        progress={"done": 0, "total": job.get("file_count") or 0})
 
-    def claim_job(self, worker_id):
+    def claim_job(self, worker_id, compatible=True):
         """
         Give the oldest matching queued job to the worker, one job at a time.
-        Returns `(job or None, jobs that failed for good)`. A worker only claims
-        while it is idle, so a job it still holds was interrupted by a restart:
-        it goes back to the queue, and this worker usually gets it again.
+        Returns `(job or None, released jobs)`. A worker only claims while it is
+        idle, so a job it still holds was interrupted by a restart: it goes back to
+        the queue, or fails after too many attempts. This worker usually gets it
+        again, unless it runs an incompatible version now: then it gets no job.
         """
         with self._lock:
             state = self._load()
             if worker_id not in state["workers"]:
                 return None, []
-            failed, changed = [], False
+            released = []
             for job in state["jobs"].values():
                 if job.get("claimed_by") == worker_id and job["state"] in WORKER_JOB_STATES:
                     self._requeue_or_fail(job, "The worker restarted.")
-                    changed = True
-                    if job["state"] == "failed":
-                        failed.append(dict(job))
+                    released.append(dict(job))
             queued = sorted(
                 (job for job in state["jobs"].values()
                  if job["state"] == "queued" and job.get("worker_id") in (None, worker_id)),
                 key=lambda job: job["created_at"],
             )
-            job = queued[0] if queued else None
+            job = queued[0] if queued and compatible else None
             if job is not None:
                 job.update(state="claimed", claimed_by=worker_id, claimed_at=self.clock(), error=None,
                            lease=uuid.uuid4().hex, attempts=job.get("attempts", 0) + 1)
-            if changed or job is not None:
+            if released or job is not None:
                 self._prune(state)
                 self._save(state)
-            return (dict(job) if job else None), failed
+            return (dict(job) if job else None), released
 
     @contextlib.contextmanager
     def unchanged(self, job_id, states, lease=None):
@@ -619,4 +618,9 @@ def install_index_files(new_dir, live_dir, backup_dir, schema, lock_timeout=60):
 
 
 def manifest_entry_key(entry):
-    return entry["name"], entry["size"], entry["mtime_ns"]
+    """
+    Two entries with the same key are the same version of a file. The change time is
+    set by the file system, so a replacement with the old modification time has a
+    different key, too.
+    """
+    return entry["name"], entry["size"], entry["mtime_ns"], entry["ctime_ns"]

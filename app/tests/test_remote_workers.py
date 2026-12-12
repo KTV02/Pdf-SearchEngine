@@ -188,6 +188,20 @@ def test_incompatible_worker_is_refused_but_shown(remote):
     assert listing["jobs"][0]["state"] == "queued"
 
 
+def test_worker_restarted_with_an_incompatible_version_releases_its_job(remote, tmp_path):
+    from remote_worker import JobCancelled, system_info
+
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    _, client = remote.add_worker()
+    _, other = remote.add_worker("Other")
+    started = remote.start_rebuild()
+    assert claim(client)["id"] == started["job"]["id"]
+    with pytest.raises(JobCancelled):
+        client.request("POST", "/worker/jobs/claim", json=dict(system_info(), index_format=999))
+    assert remote.module.task_status[started["task_id"]]["status"] == "waiting"
+    assert claim(other)["id"] == started["job"]["id"]
+
+
 def test_cancelled_job_stops_the_worker(remote, tmp_path):
     from remote_worker import JobCancelled, run_job
 
@@ -260,8 +274,8 @@ def test_silent_worker_job_is_queued_again_and_fails_in_the_end(tmp_path):
     worker, _ = store.create_worker("Desktop")
     job = store.create_job("test_index", "task", [])
     for attempt in range(1, MAX_JOB_ATTEMPTS + 1):
-        claimed, failed = store.claim_job(worker["id"])
-        assert (claimed["id"], claimed["attempts"], failed) == (job["id"], attempt, [])
+        claimed, released = store.claim_job(worker["id"])
+        assert (claimed["id"], claimed["attempts"], released) == (job["id"], attempt, [])
         assert store.expire_stale_jobs() == []
         now[0] += JOB_WORKER_TIMEOUT_SECONDS + 1
         assert [expired["id"] for expired in store.expire_stale_jobs()] == [job["id"]]
@@ -277,9 +291,9 @@ def test_restarted_worker_gets_its_job_again(tmp_path):
     job = store.create_job("test_index", "task", [])
     for _ in range(MAX_JOB_ATTEMPTS):
         assert store.claim_job(worker["id"])[0]["id"] == job["id"]
-    claimed, failed = store.claim_job(worker["id"])
+    claimed, released = store.claim_job(worker["id"])
     assert claimed is None
-    assert [item["id"] for item in failed] == [job["id"]]
+    assert [(item["id"], item["state"]) for item in released] == [(job["id"], "failed")]
 
 
 def test_heartbeats_are_rarely_written_to_disk(tmp_path):
@@ -1152,13 +1166,13 @@ def test_two_rebuild_requests_at_once_create_one_job(remote, tmp_path, monkeypat
 
 
 def damaged_settings(module, monkeypatch, damage):
-    """Returns a function that makes the settings of the index unreadable."""
+    """Returns a function that makes the settings of the index unreadable or wrong."""
     path = module.get_index_config_path("test_index")
 
     def break_settings():
-        if damage == "json":
+        if damage != "storage":
             with open(path, "w", encoding="utf-8") as handle:
-                handle.write("{")
+                handle.write(damage)
             return
 
         def failing_open(name, *args, **kwargs):
@@ -1171,7 +1185,11 @@ def damaged_settings(module, monkeypatch, damage):
     return break_settings
 
 
-@pytest.mark.parametrize("damage", ["json", "storage"])
+DAMAGES = ["storage", "{", "[]", "{}", '{"mode": "hybrid", "cloud": null}', '{"mode": "hybrid", "cloud": {"root_path": 1}}',
+           '{"mode": ["hybrid"]}', '{"mode": "other"}']
+
+
+@pytest.mark.parametrize("damage", DAMAGES)
 def test_unreadable_settings_do_not_cost_the_cloud_documents(remote, tmp_path, monkeypatch, damage):
     module = remote.module
     cloud_root = tmp_path / "cloud"
@@ -1196,7 +1214,7 @@ def test_unreadable_settings_do_not_cost_the_cloud_documents(remote, tmp_path, m
     assert found_titles(remote, "gemeinsam") == ["cloud.pdf", "local.pdf"]
 
 
-@pytest.mark.parametrize("damage", ["json", "storage"])
+@pytest.mark.parametrize("damage", DAMAGES)
 def test_worker_gets_no_pdf_while_the_settings_cannot_be_read(remote, tmp_path, monkeypatch, damage):
     """The index may have become a cloud-only one."""
     from remote_worker import ServerUnavailable
@@ -1213,7 +1231,7 @@ def test_worker_gets_no_pdf_while_the_settings_cannot_be_read(remote, tmp_path, 
         claim(client)
     response = remote.app_client.post("/admin/remote-workers/jobs", json={"index_name": "test_index"},
                                       headers=BYPASS_HEADERS)
-    assert response.status_code == 500
+    assert (response.status_code, "settings" in response.get_json()["error"]) == (500, True)
 
 
 @pytest.mark.parametrize("failing", ["jobs", "staging"])
@@ -1264,3 +1282,95 @@ def test_startup_recovery_is_repeated_until_it_works(remote, tmp_path, monkeypat
     enqueue(*queued[0])
     assert remote.wait_for_task(started["task_id"])["status"] == "done"
     assert indexed_titles(module) == ["a.pdf"]
+
+
+def test_replacement_with_the_same_size_and_time_is_indexed(remote, tmp_path):
+    path = index_folder(tmp_path) / "a.pdf"
+    write_text_pdf(path, "alpha")
+    before = path.stat()
+    _, client = remote.add_worker()
+    assert rebuild(remote, tmp_path, client)["status"] == "done"
+
+    replacement = tmp_path / "replacement.pdf"
+    write_text_pdf(replacement, "bravo")
+    # The same length, whatever the PDF library writes for the dates and the id.
+    data = replacement.read_bytes()
+    data = data + b"\n" * max(0, before.st_size - len(data))
+    replacement.write_bytes(data)
+    if len(data) > before.st_size:
+        pytest.skip("the replacement is longer")
+    os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.replace(replacement, path)
+    after = path.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    assert rebuild(remote, tmp_path, client)["status"] == "done"
+    assert found_titles(remote, "bravo") == ["a.pdf"]
+    assert found_titles(remote, "alpha") == []
+
+
+def test_repeated_recovery_leaves_running_results_alone(remote, tmp_path, monkeypatch):
+    """The first result is applied already when the second one cannot be queued."""
+    from remote_worker import run_job
+
+    module = remote.module
+    other_folder = tmp_path / "ocr" / "converted" / "other_index"
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    write_text_pdf(other_folder / "b.pdf", "Beta")
+    module.create_or_open_index("other_index", check_access=False)
+    _, client = remote.add_worker()
+    enqueue = module.task_queue.enqueue
+    monkeypatch.setattr(module.task_queue, "enqueue", lambda *_args: None)  # The server stops after the uploads.
+    tasks = {}
+    for name in ("test_index", "other_index"):
+        response = remote.app_client.post("/admin/remote-workers/jobs", json={"index_name": name},
+                                          headers=BYPASS_HEADERS)
+        tasks[name] = response.get_json()["task_id"]
+        run_job(client, claim(client), str(tmp_path / "cache"), processes=1)
+    module.task_status.clear()
+
+    applying, go_on, attempts = threading.Event(), threading.Event(), []
+    validate = module.validate_remote_index
+
+    def slow_validation(*args):
+        applying.set()
+        assert go_on.wait(10)
+        return validate(*args)
+
+    def enqueue_second_one_later(*args):
+        attempts.append(args[0])
+        if len(attempts) == 2:
+            assert applying.wait(10)
+            raise RuntimeError("can't start new thread")
+        enqueue(*args)
+
+    monkeypatch.setattr(module, "validate_remote_index", slow_validation)
+    monkeypatch.setattr(module.task_queue, "enqueue", enqueue_second_one_later)
+    monkeypatch.setattr(module, "REMOTE_RECOVERY_RETRY_SECONDS", 60)
+    module.recover_remote_worker_jobs_on_startup()
+    assert not module.remote_jobs_recovered
+    module.ensure_remote_jobs_recovered()
+    go_on.set()
+    for task_id in tasks.values():
+        assert remote.wait_for_task(task_id)["status"] == "done", module.task_status
+    assert len(attempts) == 3 and attempts[1] == attempts[2]
+
+
+def test_result_that_cannot_be_queued_ends_the_job(remote, tmp_path, monkeypatch):
+    from remote_worker import JobCancelled, run_job
+
+    module = remote.module
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    _, client = remote.add_worker()
+    started = remote.start_rebuild()
+    enqueue = module.task_queue.enqueue
+
+    def no_thread(*_args):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(module.task_queue, "enqueue", no_thread)
+    with pytest.raises(JobCancelled):  # The worker sends it again, but the job has ended.
+        run_job(client, claim(client), str(tmp_path / "cache"), processes=1)
+    assert module.task_status[started["task_id"]]["status"] == "failed"
+    assert os.listdir(module.REMOTE_WORKER_STAGING_FOLDER) == []
+    monkeypatch.setattr(module.task_queue, "enqueue", enqueue)
+    assert rebuild(remote, tmp_path, client)["status"] == "done"

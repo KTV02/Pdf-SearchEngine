@@ -3849,6 +3849,12 @@ def drive_index(backend_module, monkeypatch):
             module.delete_cloud_provider_document("test_index", self.document)
             return self.changes
 
+        def refuses_changes(self):
+            for change in (self.edit, self.delete):
+                with pytest.raises(RuntimeError, match="not in the index yet"):
+                    change()
+                assert self.changes == []
+
         def edit(self):
             self.changes.clear()
             module.sync_cloud_provider_document_update("test_index", self.document, __file__)
@@ -3921,14 +3927,37 @@ def test_google_drive_changes_nothing_while_the_index_has_the_document_of_anothe
     drive_index.items.append(drive_item("newer", "2026-02-01"))
     for _ in range(2):  # Also if the next attempt fails, with yet another file.
         drive_index.sync(unreadable=["a.pdf"])
-        for change in (drive_index.edit, drive_index.delete):
-            with pytest.raises(RuntimeError, match="not in the index yet"):
-                change()
-            assert drive_index.changes == []
+        drive_index.refuses_changes()
         drive_index.items.append(drive_item("newest", "2026-03-01"))
     drive_index.sync()
     assert drive_index.edit() == [("PATCH", "/files/newest")]
     assert drive_index.delete() == [("DELETE", "/files/newest")]
+
+
+def test_google_drive_changes_nothing_if_the_origin_of_the_document_is_unknown(drive_index, backend_module):
+    """Older versions did not save which file is in the index, and a sync can stop before it does."""
+    root = backend_module.provider_documents_root(
+        "test_index", backend_module.load_index_config("test_index")["cloud"], {"id": "connection"})
+    manifest = {"files": {"a.pdf": {"index_pending": {"remote_item_id": "pending"}}}}
+    backend_module.save_provider_sync_manifest(root, manifest)
+    drive_index.items = [drive_item("pending")]
+    drive_index.refuses_changes()
+    drive_index.items = [drive_item("newer")]
+    drive_index.sync(unreadable=["a.pdf"])
+    drive_index.refuses_changes()
+    drive_index.sync()
+    assert drive_index.delete() == [("DELETE", "/files/newer")]
+
+
+def test_google_drive_changes_nothing_if_an_older_file_is_back_and_not_indexed_yet(drive_index):
+    drive_index.items = [drive_item("old")]
+    drive_index.sync()
+    # The sync stopped: perhaps after "other" got into the index, perhaps before.
+    drive_index.items = [drive_item("other")]
+    drive_index.sync(unreadable=["a.pdf"])
+    drive_index.items = [drive_item("old", "2026-02-01"), drive_item("other")]
+    drive_index.sync(unreadable=["a.pdf"])
+    drive_index.refuses_changes()
 
 
 def test_google_drive_new_version_that_is_not_indexed_yet_is_still_the_same_file(drive_index):
@@ -4168,3 +4197,26 @@ def test_downloading_cloud_sync_does_not_hold_up_a_deploy(mirrored_index, monkey
     module.cloud_sync_index_state["test_index"] = {"task_id": "active"}
     module.update_task_status("active", module.CLOUD_DOWNLOAD_TASK_STATUS, index_name="test_index")
     assert module.cloud_sync_task_active("test_index")
+
+
+def test_task_queue_works_again_after_its_thread_could_not_start(monkeypatch):
+    import task_queue
+
+    manager, done = task_queue.TaskQueueManager(), threading.Event()
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", lambda _thread: (_ for _ in ()).throw(RuntimeError("no thread")))
+        with pytest.raises(RuntimeError, match="no thread"):
+            manager.enqueue("test_index", done.set)
+    manager.enqueue("test_index", done.set)
+    assert done.wait(5)
+
+
+@pytest.mark.parametrize("damage", ["{", '{"mode": "hybrid", "cloud": null}'])
+def test_failed_cloud_sync_does_not_overwrite_damaged_settings(backend_module, damage):
+    """Saving the defaults would turn the index into a standalone one."""
+    backend_module.create_or_open_index("test_index", check_access=False)
+    path = Path(backend_module.get_index_config_path("test_index"))
+    path.write_text(damage)
+    backend_module.run_cloud_sync_task("test_index", "sync", "test")
+    assert backend_module.task_status["sync"]["status"] == "failed"
+    assert path.read_text() == damage
