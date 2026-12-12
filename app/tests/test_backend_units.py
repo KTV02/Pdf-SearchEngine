@@ -3837,9 +3837,12 @@ def drive_index(backend_module, monkeypatch):
         items, broken, downloads, changes = [], set(), [], []
         document = {"source": "cloud", "cloud_relative_path": "a.pdf"}
 
-        def sync(self):
+        def sync(self, unreadable=()):
+            """`unreadable` files are downloaded, but cannot be indexed."""
             self.downloads.clear()
-            return module.sync_google_drive_connection_folder("test_index", module.load_index_config("test_index"))
+            result = module.sync_google_drive_connection_folder("test_index", module.load_index_config("test_index"))
+            module.finish_provider_index_update(result, unreadable)
+            return result
 
         def delete(self):
             self.changes.clear()
@@ -3912,6 +3915,30 @@ def test_google_drive_changes_the_synced_file_if_a_newer_one_was_not_downloaded(
     assert drive_index.delete() == [("DELETE", "/files/old")]
 
 
+def test_google_drive_changes_nothing_while_the_index_has_the_document_of_another_file(drive_index):
+    drive_index.items = [drive_item("old")]
+    drive_index.sync()
+    drive_index.items.append(drive_item("newer", "2026-02-01"))
+    for _ in range(2):  # Also if the next attempt fails, with yet another file.
+        drive_index.sync(unreadable=["a.pdf"])
+        for change in (drive_index.edit, drive_index.delete):
+            with pytest.raises(RuntimeError, match="not in the index yet"):
+                change()
+            assert drive_index.changes == []
+        drive_index.items.append(drive_item("newest", "2026-03-01"))
+    drive_index.sync()
+    assert drive_index.edit() == [("PATCH", "/files/newest")]
+    assert drive_index.delete() == [("DELETE", "/files/newest")]
+
+
+def test_google_drive_new_version_that_is_not_indexed_yet_is_still_the_same_file(drive_index):
+    drive_index.items = [drive_item("pdf")]
+    drive_index.sync()
+    drive_index.items = [drive_item("pdf", "2026-02-01")]
+    drive_index.sync(unreadable=["a.pdf"])
+    assert drive_index.delete() == [("DELETE", "/files/pdf")]
+
+
 def test_google_drive_never_changes_a_folder_with_the_name_of_a_pdf(drive_index):
     folder = drive_item("folder", "2026-02-01", "application/vnd.google-apps.folder")
     drive_index.items = [drive_item("pdf"), folder]
@@ -3943,13 +3970,22 @@ def test_google_drive_without_a_synced_id_needs_a_unique_name(drive_index):
     assert drive_index.delete() == [("DELETE", "/files/one")]
 
 
-def test_google_drive_file_created_again_by_an_edit_can_be_edited_again(drive_index):
-    drive_index.items = [drive_item("old")]
-    drive_index.sync()
+@pytest.mark.parametrize("known", [True, False])
+def test_google_drive_file_created_again_by_an_edit_is_the_document(drive_index, known):
+    if known:
+        drive_index.items = [drive_item("old")]
+        drive_index.sync()
     drive_index.items = []
     assert drive_index.edit() == [("POST", "/files")]
     drive_index.items = [drive_item("new")]
     assert drive_index.edit() == [("PATCH", "/files/new")]
+    drive_index.items = [drive_item("other")]
+    with pytest.raises(RuntimeError, match="replaced"):
+        drive_index.delete()
+    # The next sync reads the edited file again.
+    drive_index.items = [drive_item("new")]
+    drive_index.sync()
+    assert drive_index.downloads == ["new"]
 
 
 def test_renamed_pdf_gets_a_new_virtual_path_and_years(backend_module):

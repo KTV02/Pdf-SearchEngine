@@ -489,15 +489,28 @@ def normalize_index_config(index_name, raw_config=None, existing_config=None):
 
 
 def load_index_config(index_name):
+    try:
+        return read_index_config(index_name)
+    except (OSError, RuntimeError):
+        logger.warning("Unable to read index config for %s", index_name, exc_info=True)
+        return normalize_index_config(index_name)
+
+
+def read_index_config(index_name):
+    """
+    Like `load_index_config`, but raises if there are settings that cannot be read.
+    For decisions that must not take such an index for a standalone one.
+    """
     validate_index_name(index_name)
-    config_path = get_index_config_path(index_name)
-    raw_config = {}
-    if os.path.exists(config_path):
-        try:
-            with open(config_path, "r") as f:
-                raw_config = json.load(f)
-        except Exception:
-            logger.warning("Unable to read index config for %s", index_name, exc_info=True)
+    try:
+        with open(get_index_config_path(index_name), "r") as f:
+            raw_config = json.load(f)
+    except FileNotFoundError:  # An index without settings is a standalone one.
+        raw_config = {}
+    except ValueError as error:
+        raise RuntimeError("The settings of this index are damaged") from error
+    if not isinstance(raw_config, dict):
+        raise RuntimeError("The settings of this index are damaged")
     return normalize_index_config(index_name, raw_config)
 
 
@@ -3084,6 +3097,8 @@ def load_provider_sync_manifest(root_path):
     `files` describes the files as they are in the index, by relative path. A file
     that is downloaded but not yet indexed has only `index_pending` with its
     description. Versions that do not know this field then download it again.
+    If an older version of the document is in the index, `indexed_item_id` next to
+    it is the id of the remote file that the indexed version came from.
     `failing` lists the files whose last download failed, the latest attempt last.
     """
     path = provider_sync_manifest_path(root_path)
@@ -3128,11 +3143,24 @@ def save_provider_sync_manifest(root_path, manifest):
     return payload
 
 
-def synced_cloud_entry(manifest, relative_path):
-    """The manifest's description of the remote file that the local copy came from."""
-    entry = manifest["files"].get(relative_path)
-    entry = entry if isinstance(entry, dict) else {}
-    return entry.get("index_pending") or entry
+def indexed_item_id(manifest_entry):
+    """The id of the remote file that the indexed document came from, "" if unknown."""
+    pending = manifest_entry.get("index_pending")
+    return str(manifest_entry.get("indexed_item_id" if pending else "remote_item_id") or "")
+
+
+def google_drive_document_item_id(root_path, relative_path):
+    """
+    The id of the remote file that an edit or a deletion of this document may
+    change, "" if unknown. Raises if the index still has the document of another file.
+    """
+    entry = load_provider_sync_manifest(root_path)["files"].get(relative_path) or {}
+    indexed_id = indexed_item_id(entry)
+    downloaded_id = str((entry.get("index_pending") or entry).get("remote_item_id") or "")
+    if indexed_id and indexed_id != downloaded_id:
+        raise RuntimeError(f"'{os.path.basename(relative_path)}' was replaced in Google Drive, and the new file is "
+                           "not in the index yet. Sync the index, then try again")
+    return downloaded_id
 
 
 def prune_empty_cloud_dirs(start_path, root_path):
@@ -3244,7 +3272,7 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
                 continue
             consecutive_failures = 0
             failing.pop(relative_path, None)
-            manifest_files[relative_path] = {"index_pending": {
+            manifest_files[relative_path] = {"indexed_item_id": indexed_item_id(manifest_entry), "index_pending": {
                 "remote_item_id": remote_item.get("remote_item_id"),
                 "remote_path": remote_item.get("remote_path"),
                 "etag": remote_item.get("etag"),
@@ -3362,16 +3390,21 @@ def sync_cloud_provider_document_update(index_name, metadata, local_path):
     if not remote_file_path:
         raise ValueError("Cloud document has no remote path")
     connection = get_connected_provider_connection(provider, cloud.get("connection_id"))
+    if provider != GOOGLE_DRIVE_CLOUD_PROVIDER:
+        return upload_provider_file_to_path(provider, connection, remote_file_path, local_path,
+                                            content_type="application/pdf")
+
+    # In Google Drive, a path does not identify a file.
     root_path = provider_documents_root(index_name, cloud, connection)
-    manifest = load_provider_sync_manifest(root_path)
-    entry = synced_cloud_entry(manifest, metadata.get("cloud_relative_path"))
+    relative_path = metadata.get("cloud_relative_path")
+    item_id = google_drive_document_item_id(root_path, relative_path)
     result = upload_provider_file_to_path(provider, connection, remote_file_path, local_path,
-                                          content_type="application/pdf",
-                                          synced_item_id=str(entry.get("remote_item_id") or ""))
-    new_item_id = (result or {}).get("remote_item_id")
-    if entry and new_item_id and new_item_id != entry.get("remote_item_id"):
-        # The file was gone in the cloud and has been created again.
-        entry["remote_item_id"] = new_item_id
+                                          content_type="application/pdf", synced_item_id=item_id)
+    if result.get("remote_item_id") not in (None, item_id):
+        # The file was gone, or not known yet. Without a description of its version,
+        # the next sync downloads it again.
+        manifest = load_provider_sync_manifest(root_path)
+        manifest["files"][relative_path] = {"remote_item_id": result["remote_item_id"]}
         save_provider_sync_manifest(root_path, manifest)
     return result
 
@@ -3389,10 +3422,11 @@ def delete_cloud_provider_document(index_name, metadata):
     if not remote_file_path:
         return None
     connection = get_connected_provider_connection(provider, cloud.get("connection_id"))
-    root_path = provider_documents_root(index_name, cloud, connection)
-    entry = synced_cloud_entry(load_provider_sync_manifest(root_path), metadata.get("cloud_relative_path"))
-    return delete_provider_file_by_path(provider, connection, remote_file_path,
-                                        str(entry.get("remote_item_id") or ""))
+    if provider != GOOGLE_DRIVE_CLOUD_PROVIDER:
+        return delete_provider_file_by_path(provider, connection, remote_file_path)
+    item_id = google_drive_document_item_id(provider_documents_root(index_name, cloud, connection),
+                                            metadata.get("cloud_relative_path"))
+    return delete_provider_file_by_path(provider, connection, remote_file_path, item_id)
 
 
 def sync_low_data_preview_to_provider(index_name, config, cache_path):
@@ -10524,6 +10558,13 @@ REMOTE_WORKER_RESULT_NAME = "result.tar.gz"
 REMOTE_WORKER_MIN_FREE_BYTES = 512 * 1024 * 1024
 
 
+# If the jobs cannot be read when the server starts, it tries again after this time.
+REMOTE_RECOVERY_RETRY_SECONDS = 5
+REMOTE_RECOVERY_MAX_RETRY_SECONDS = 600
+remote_recovery_lock = threading.Lock()
+remote_jobs_recovered = False
+
+
 # Task states while the work is on another computer. The server itself is idle and
 # may restart or be updated then, so they differ from "queued" and "processing".
 REMOTE_TASK_WAITING = "waiting"
@@ -10566,7 +10607,7 @@ class LiveIndex:
         index_path = os.path.join(INDEX_FOLDER, index_name)
         if not index.exists_in(index_path):
             raise RuntimeError("no index found")
-        config = load_index_config(index_name)
+        config = read_index_config(index_name)
         cloud_root = config["cloud"]["root_path"] if index_has_cloud_source(index_name, config) else None
         self.searcher = index.open_dir(index_path).searcher()
         try:
@@ -10608,7 +10649,7 @@ def remote_rebuild_obstacle(index_name):
     """Why a worker must not rebuild this index (any more), or None."""
     if not os.path.isdir(os.path.join(INDEX_FOLDER, index_name)):
         return "The index no longer exists."
-    if not index_accepts_uploads(index_name, load_index_config(index_name)):
+    if not index_accepts_uploads(index_name, read_index_config(index_name)):
         return "Only indexes with uploaded PDFs can be rebuilt on a remote worker."
     return None
 
@@ -10634,6 +10675,7 @@ def remove_remote_job_files(job_id):
 
 
 def expire_remote_worker_jobs():
+    ensure_remote_jobs_recovered()
     for job in remote_worker_store.expire_stale_jobs():
         if job["state"] == "failed":
             fail_remote_job_task(job, f"Remote rebuild failed: {job['error']} The index is unchanged.")
@@ -10691,6 +10733,7 @@ def admin_create_remote_worker():
 def admin_delete_remote_worker(worker_id):
     try:
         ensure_admin_access()
+        ensure_remote_jobs_recovered()
         # If a result of this worker is going live right now, this waits until it is.
         with index_publication_lock:
             deleted, failed_jobs = remote_worker_store.delete_worker(worker_id)
@@ -10712,6 +10755,7 @@ def admin_create_remote_rebuild():
         data = request.get_json(silent=True) or {}
         index_name = validate_index_name(data.get("index_name"))
         ensure_index_access(index_name, action="write")
+        ensure_remote_jobs_recovered()
         worker_id = data.get("worker_id") or None
         obstacle = remote_rebuild_obstacle(index_name)
         if obstacle:
@@ -10740,6 +10784,7 @@ def admin_create_remote_rebuild():
 def admin_cancel_remote_rebuild(job_id):
     try:
         ensure_admin_access()
+        ensure_remote_jobs_recovered()
         job = remote_worker_store.finish_job(job_id, "cancelled", "Cancelled by an admin.",
                                              expected_states=("queued",) + WORKER_JOB_STATES)
         if job is None:
@@ -11047,7 +11092,7 @@ def apply_remote_changes(ix, job, manifest, summary):
     live = open_live_index(index_name)
     try:
         ensure_pdfs_available(current, live)
-        if live is None and index_has_cloud_source(index_name):
+        if live is None and index_has_cloud_source(index_name, read_index_config(index_name)):
             raise RuntimeError("The current index cannot be read, so its cloud documents cannot be kept. "
                                "Rebuild it on the server")
 
@@ -11175,7 +11220,7 @@ def apply_remote_rebuild(job, worker_name):
         # The cloud documents are in the new index already. Changes in the cloud
         # folder are the business of an ordinary sync with its own task.
         cloud_sync_task_id = None
-        if index_has_cloud_source(index_name, load_index_config(index_name)):
+        if index_has_cloud_source(index_name, read_index_config(index_name)):
             cloud_sync_task_id = queue_cloud_sync_task(index_name, reason="remote_rebuild")
         result = {
             "action": "remote_rebuild",
@@ -11205,35 +11250,82 @@ def apply_remote_rebuild(job, worker_name):
         remove_remote_job_files(job_id)
 
 
-def recover_remote_worker_jobs_on_startup():
+def recover_remote_worker_jobs():
     """
     Jobs on a worker simply continue. An uploaded result is applied now; if the
     server stopped while it applied one, the job fails instead of trying again
     and again. The live index is complete in either case.
     """
+    # Read everything first. If that fails, nothing has happened yet and it can be repeated.
+    jobs = remote_worker_store.list_jobs()
+    results = set()
+    for job in jobs:
+        try:
+            os.stat(os.path.join(REMOTE_WORKER_STAGING_FOLDER, job["id"], REMOTE_WORKER_RESULT_NAME))
+            results.add(job["id"])
+        except FileNotFoundError:
+            pass
     try:
-        keep = {"previous"}
-        for job in remote_worker_store.list_jobs():
-            staging = os.path.join(REMOTE_WORKER_STAGING_FOLDER, job["id"])
-            if job["state"] == "uploaded" and os.path.isfile(os.path.join(staging, REMOTE_WORKER_RESULT_NAME)):
-                keep.add(job["id"])
-                queue_remote_result(job, job.get("worker_name") or "")
-            elif job["state"] in ("uploaded", "applying"):
-                remote_worker_store.settle_job(job["id"], "failed", "The server restarted while applying the result.")
-                fail_remote_job_task(job, "Remote rebuild failed: the server restarted while applying the result.")
-            elif job["state"] == "queued":
-                update_task_status(job["task_id"], REMOTE_TASK_WAITING, message="Waiting for a remote worker...",
-                                   index_name=job["index_name"],
-                                   result={"action": "remote_rebuild", "job_id": job["id"],
-                                           "file_count": job["file_count"]})
-        if os.path.isdir(REMOTE_WORKER_STAGING_FOLDER):
-            for name in os.listdir(REMOTE_WORKER_STAGING_FOLDER):
-                if name.startswith("upload-"):
-                    os.remove(os.path.join(REMOTE_WORKER_STAGING_FOLDER, name))
-                elif name not in keep:
-                    remove_remote_job_files(name)
+        staged_names = os.listdir(REMOTE_WORKER_STAGING_FOLDER)
+    except FileNotFoundError:
+        staged_names = []
+
+    keep = {"previous"}
+    for job in jobs:
+        if job["state"] == "uploaded" and job["id"] in results:
+            keep.add(job["id"])
+            queue_remote_result(job, job.get("worker_name") or "")
+        elif job["state"] in ("uploaded", "applying"):
+            remote_worker_store.settle_job(job["id"], "failed", "The server restarted while applying the result.")
+            fail_remote_job_task(job, "Remote rebuild failed: the server restarted while applying the result.")
+        elif job["state"] == "queued":
+            update_task_status(job["task_id"], REMOTE_TASK_WAITING, message="Waiting for a remote worker...",
+                               index_name=job["index_name"],
+                               result={"action": "remote_rebuild", "job_id": job["id"],
+                                       "file_count": job["file_count"]})
+    for name in staged_names:
+        if name.startswith("upload-"):
+            try:
+                os.remove(os.path.join(REMOTE_WORKER_STAGING_FOLDER, name))
+            except OSError:
+                logger.warning("Unable to remove an incomplete upload", exc_info=True)
+        elif name not in keep:
+            remove_remote_job_files(name)
+
+
+def ensure_remote_jobs_recovered():
+    """
+    Nothing may touch remote jobs before they are recovered. So the recovery only
+    sees jobs from before the restart, and each uploaded result is queued once.
+    """
+    global remote_jobs_recovered
+    if remote_jobs_recovered:
+        return
+    with remote_recovery_lock:
+        if not remote_jobs_recovered:
+            recover_remote_worker_jobs()
+            remote_jobs_recovered = True
+
+
+def retry_remote_job_recovery():
+    delay = REMOTE_RECOVERY_RETRY_SECONDS
+    while not remote_jobs_recovered:
+        time.sleep(delay)
+        delay = min(delay * 2, REMOTE_RECOVERY_MAX_RETRY_SECONDS)
+        try:
+            ensure_remote_jobs_recovered()
+        except Exception as error:
+            logger.warning("Unable to recover remote worker jobs, trying again in %d s: %s", delay, error)
+
+
+def recover_remote_worker_jobs_on_startup():
+    global remote_jobs_recovered
+    remote_jobs_recovered = False
+    try:
+        ensure_remote_jobs_recovered()
     except Exception:
-        logger.warning("Unable to recover remote worker jobs", exc_info=True)
+        logger.warning("Unable to recover remote worker jobs, trying again later", exc_info=True)
+        threading.Thread(target=retry_remote_job_recovery, name="remote-job-recovery", daemon=True).start()
 
 
 def resume_paused_indexing_jobs_on_startup():

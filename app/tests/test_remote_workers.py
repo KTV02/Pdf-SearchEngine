@@ -1149,3 +1149,118 @@ def test_two_rebuild_requests_at_once_create_one_job(remote, tmp_path, monkeypat
     assert sorted(codes) == [202, 400]
     assert len(module.remote_worker_store.list_jobs()) == 1
     assert len(os.listdir(module.remote_worker_store.jobs_dir)) == 1
+
+
+def damaged_settings(module, monkeypatch, damage):
+    """Returns a function that makes the settings of the index unreadable."""
+    path = module.get_index_config_path("test_index")
+
+    def break_settings():
+        if damage == "json":
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("{")
+            return
+
+        def failing_open(name, *args, **kwargs):
+            if name == path:
+                raise OSError(5, "Input/output error")
+            return open(name, *args, **kwargs)
+
+        monkeypatch.setattr(module, "open", failing_open, raising=False)
+
+    return break_settings
+
+
+@pytest.mark.parametrize("damage", ["json", "storage"])
+def test_unreadable_settings_do_not_cost_the_cloud_documents(remote, tmp_path, monkeypatch, damage):
+    module = remote.module
+    cloud_root = tmp_path / "cloud"
+    write_text_pdf(cloud_root / "cloud.pdf", "Wolke gemeinsam")
+    write_text_pdf(index_folder(tmp_path) / "local.pdf", "Lokal gemeinsam")
+    module.add_to_index("test_index", str(index_folder(tmp_path) / "local.pdf"), "local.pdf")
+    module.save_index_config("test_index", {"mode": "hybrid", "cloud": {
+        "provider": "mounted_folder", "root_path": str(cloud_root), "sync_enabled": False}}, validate=False)
+    monkeypatch.setattr(module, "validate_index_config_for_save", lambda _config: None)
+    module.run_cloud_sync_task("test_index", "sync", "test")
+    break_settings = damaged_settings(module, monkeypatch, damage)
+    live_index = module.LiveIndex
+
+    def live_index_without_settings(index_name):
+        break_settings()
+        return live_index(index_name)
+
+    monkeypatch.setattr(module, "LiveIndex", live_index_without_settings)
+    _, client = remote.add_worker()
+    task = rebuild(remote, tmp_path, client)
+    assert (task["status"], "unchanged" in task["message"]) == ("failed", True)
+    assert found_titles(remote, "gemeinsam") == ["cloud.pdf", "local.pdf"]
+
+
+@pytest.mark.parametrize("damage", ["json", "storage"])
+def test_worker_gets_no_pdf_while_the_settings_cannot_be_read(remote, tmp_path, monkeypatch, damage):
+    """The index may have become a cloud-only one."""
+    from remote_worker import ServerUnavailable
+
+    module = remote.module
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    _, client = remote.add_worker()
+    remote.start_rebuild()
+    job = claim(client)
+    damaged_settings(module, monkeypatch, damage)()
+    with pytest.raises(ServerUnavailable):
+        client.job_request(job, "GET", "files/0")
+    with pytest.raises(ServerUnavailable):
+        claim(client)
+    response = remote.app_client.post("/admin/remote-workers/jobs", json={"index_name": "test_index"},
+                                      headers=BYPASS_HEADERS)
+    assert response.status_code == 500
+
+
+@pytest.mark.parametrize("failing", ["jobs", "staging"])
+def test_startup_recovery_is_repeated_until_it_works(remote, tmp_path, monkeypatch, failing):
+    from remote_worker import ServerUnavailable, run_job, system_info
+
+    module = remote.module
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    _, client = remote.add_worker()
+    started = remote.start_rebuild()
+    queued, enqueue = [], module.task_queue.enqueue
+    # The server stops right after the upload.
+    monkeypatch.setattr(module.task_queue, "enqueue", lambda *args: queued.append(args))
+    run_job(client, claim(client), str(tmp_path / "cache"), processes=1)
+    queued.clear()
+    module.task_status.clear()
+
+    broken = threading.Event()
+    broken.set()
+    load, stat_file = module.remote_worker_store._load, os.stat
+
+    def failing_load():
+        if failing == "jobs" and broken.is_set():
+            raise OSError(5, "Input/output error")
+        return load()
+
+    def failing_stat(path, *args, **kwargs):
+        if failing == "staging" and broken.is_set() and str(path).endswith(module.REMOTE_WORKER_RESULT_NAME):
+            raise OSError(5, "Input/output error")
+        return stat_file(path, *args, **kwargs)
+
+    monkeypatch.setattr(module.remote_worker_store, "_load", failing_load)
+    monkeypatch.setattr(os, "stat", failing_stat)
+    monkeypatch.setattr(module, "REMOTE_RECOVERY_RETRY_SECONDS", 0.2)
+    module.recover_remote_worker_jobs_on_startup()
+    assert queued == []
+    # Nothing else touches the jobs until then.
+    with pytest.raises(ServerUnavailable):
+        client.request("POST", "/worker/heartbeat", json=system_info())
+
+    broken.clear()
+    deadline = time.time() + 10
+    while not queued and time.time() < deadline:
+        time.sleep(0.05)
+    client.request("POST", "/worker/heartbeat", json=system_info())
+    module.ensure_remote_jobs_recovered()
+    assert len(queued) == 1
+    enqueue(*queued[0])
+    assert remote.wait_for_task(started["task_id"])["status"] == "done"
+    assert indexed_titles(module) == ["a.pdf"]
