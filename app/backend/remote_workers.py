@@ -14,6 +14,7 @@ import contextlib
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -28,6 +29,8 @@ from whoosh.codec.whoosh3 import W3Segment
 from whoosh.filedb.filestore import FileStorage
 from whoosh.index import TOC, clean_files
 from whoosh.util.filelock import try_for
+
+logger = logging.getLogger(__name__)
 
 # Bump on incompatible changes of the HTTP protocol between server and worker.
 WORKER_PROTOCOL_VERSION = 1
@@ -103,6 +106,7 @@ class RemoteWorkerStore:
         self.clock = clock
         self._lock = threading.RLock()
         self._live = {}  # worker id -> {"last_seen", "info"}, newer than the file
+        self._settled = {}  # job id -> final state that could not be saved yet
 
     # ---- persistence -------------------------------------------------------
 
@@ -119,6 +123,9 @@ class RemoteWorkerStore:
         for worker_id, live in self._live.items():
             if worker_id in state["workers"]:
                 state["workers"][worker_id].update(live)
+        for job_id, final in self._settled.items():
+            if job_id in state["jobs"]:
+                state["jobs"][job_id].update(final)
         return state
 
     def _save(self, state):
@@ -134,6 +141,7 @@ class RemoteWorkerStore:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
             raise
+        self._settled.clear()  # `_load` put them into `state`.
 
     def _manifest_path(self, job_id):
         if not re.fullmatch(r"[0-9a-f]{32}", job_id or ""):
@@ -265,16 +273,15 @@ class RemoteWorkerStore:
                 pass
 
     def create_job(self, index_name, task_id, files, worker_id=None):
+        """Queue a rebuild. An index has one unfinished job at a time."""
         job_id = uuid.uuid4().hex
-        os.makedirs(self.jobs_dir, exist_ok=True)
-        manifest_path = self._manifest_path(job_id)
-        with open(manifest_path, "w", encoding="utf-8") as handle:
-            json.dump({"files": files}, handle)
         with self._lock:
             state = self._load()
             if worker_id is not None and worker_id not in state["workers"]:
-                os.remove(manifest_path)
                 raise KeyError("Unknown worker")
+            if any(job["index_name"] == index_name and job["state"] not in FINISHED_JOB_STATES
+                   for job in state["jobs"].values()):
+                raise ValueError("A remote rebuild of this index is already queued or running.")
             job = {
                 "id": job_id,
                 "index_name": index_name,
@@ -293,7 +300,16 @@ class RemoteWorkerStore:
                 "file_count": len(files),
             }
             state["jobs"][job_id] = job
-            self._save(state)
+            os.makedirs(self.jobs_dir, exist_ok=True)
+            manifest_path = self._manifest_path(job_id)
+            try:
+                with open(manifest_path, "w", encoding="utf-8") as handle:
+                    json.dump({"files": files}, handle)
+                self._save(state)
+            except BaseException:
+                if os.path.exists(manifest_path):
+                    os.remove(manifest_path)
+                raise
             return dict(job)
 
     def load_manifest(self, job_id):
@@ -309,15 +325,6 @@ class RemoteWorkerStore:
         with self._lock:
             jobs = [dict(job) for job in self._load()["jobs"].values()]
         return sorted(jobs, key=lambda job: job.get("created_at") or 0, reverse=True)
-
-    def active_job_for_index(self, index_name):
-        with self._lock:
-            return next(
-                (dict(job) for job in self._load()["jobs"].values()
-                 if job["index_name"] == index_name
-                 and job["state"] in ("queued",) + ACTIVE_JOB_STATES),
-                None,
-            )
 
     def _requeue_or_fail(self, job, reason):
         """After a lost worker: try again later, but not forever."""
@@ -406,6 +413,23 @@ class RemoteWorkerStore:
             self._prune(state)
             self._save(state)
             return dict(job)
+
+    def settle_job(self, job_id, job_state, error=None):
+        """
+        Finish a job that nothing else will finish. Never fails: if the state cannot
+        be saved (a full disk, for example), it is kept in memory and saved with the
+        next change that can be.
+        """
+        final = {}
+        self._finish(final, job_state, error)
+        with self._lock:
+            self._settled[job_id] = final
+            try:
+                state = self._load()
+                self._prune(state)
+                self._save(state)
+            except (OSError, ValueError) as save_error:
+                logger.warning("The final state of job %s could not be saved yet: %s", job_id, save_error)
 
     def expire_stale_jobs(self):
         """

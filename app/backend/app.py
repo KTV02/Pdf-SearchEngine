@@ -2661,7 +2661,14 @@ def newest_file_key(modified_at, item_id):
     return str(modified_at or ""), str(item_id or "")
 
 
-def find_google_drive_child_file(connection, parent_id, file_name):
+def find_google_drive_child_file(connection, parent_id, file_name, synced_item_id=None):
+    """
+    The file with this name in a folder, or None. Several items can have the same name.
+
+    For an indexed document, `synced_item_id` is the id of the file that its local
+    copy came from ("" if unknown). Only that file is the document, so this raises if
+    the name now stands for something else, instead of changing another file.
+    """
     file_name_query = google_drive_query_string(file_name)
     parent_id_query = google_drive_query_string(parent_id)
     matches = google_drive_list_files(
@@ -2669,12 +2676,20 @@ def find_google_drive_child_file(connection, parent_id, file_name):
         f"'{parent_id_query}' in parents and name = '{file_name_query}' and trashed = false",
         "id, name, mimeType, size, md5Checksum, modifiedTime, version",
     )
-    # Several files can have the same name. Take the one that the sync takes.
-    exact = [item for item in matches if item.get("name") == file_name] or matches
-    return max(exact, key=lambda item: newest_file_key(item.get("modifiedTime"), item.get("id")), default=None)
+    matches = [item for item in matches if item.get("mimeType") != GOOGLE_DRIVE_FOLDER_MIME_TYPE]
+    if synced_item_id:
+        synced = next((item for item in matches if item.get("id") == synced_item_id), None)
+        if matches and not synced:
+            raise RuntimeError(f"'{file_name}' was replaced in Google Drive. Sync the index, then try again")
+        return synced
+    files = [item for item in matches if item.get("name") == file_name] or matches
+    if synced_item_id is not None and len(files) > 1:
+        raise RuntimeError(f"Google Drive has several files named '{file_name}'. Sync the index, then try again")
+    return max(files, key=lambda item: newest_file_key(item.get("modifiedTime"), item.get("id")), default=None)
 
 
-def upload_google_drive_file_to_path(connection, remote_file_path, local_file_path, content_type="application/octet-stream"):
+def upload_google_drive_file_to_path(connection, remote_file_path, local_file_path,
+                                     content_type="application/octet-stream", synced_item_id=None):
     remote_file_path = normalize_virtual_path(remote_file_path)
     parent_path = normalize_virtual_path(str(PurePosixPath(remote_file_path).parent))
     if parent_path == ".":
@@ -2682,7 +2697,7 @@ def upload_google_drive_file_to_path(connection, remote_file_path, local_file_pa
     file_name = os.path.basename(remote_file_path)
     parent_item = ensure_google_drive_remote_folder_path(connection, parent_path)
     parent_id = parent_item.get("id") or "root"
-    existing_file = find_google_drive_child_file(connection, parent_id, file_name)
+    existing_file = find_google_drive_child_file(connection, parent_id, file_name, synced_item_id)
     file_size = os.path.getsize(local_file_path)
 
     metadata = {
@@ -2733,7 +2748,7 @@ def upload_google_drive_file_to_path(connection, remote_file_path, local_file_pa
     }
 
 
-def find_google_drive_file_by_path(connection, remote_file_path):
+def find_google_drive_file_by_path(connection, remote_file_path, synced_item_id=None):
     remote_file_path = normalize_virtual_path(remote_file_path)
     if not remote_file_path:
         return None
@@ -2743,12 +2758,13 @@ def find_google_drive_file_by_path(connection, remote_file_path):
     parent_item = google_drive_folder_path(connection, parent_path, create=False)
     if not parent_item:
         return None
-    return find_google_drive_child_file(connection, parent_item.get("id") or "root", os.path.basename(remote_file_path))
+    return find_google_drive_child_file(connection, parent_item.get("id") or "root",
+                                        os.path.basename(remote_file_path), synced_item_id)
 
 
-def delete_google_drive_file_by_path(connection, remote_file_path):
+def delete_google_drive_file_by_path(connection, remote_file_path, synced_item_id=None):
     remote_file_path = normalize_virtual_path(remote_file_path)
-    remote_file = find_google_drive_file_by_path(connection, remote_file_path)
+    remote_file = find_google_drive_file_by_path(connection, remote_file_path, synced_item_id)
     if not remote_file:
         return {"remote_path": remote_file_path, "deleted": False}
     google_drive_request(
@@ -3049,6 +3065,12 @@ def managed_cloud_documents_root(index_name, connection_id, remote_path):
     )
 
 
+def provider_documents_root(index_name, cloud, connection):
+    """The local folder with the copies of a connected cloud folder."""
+    return cloud.get("root_path") or managed_cloud_documents_root(
+        index_name, connection["id"], normalize_virtual_path(cloud.get("remote_path") or ""))
+
+
 PROVIDER_SYNC_MANIFEST_SAVE_SECONDS = 60
 MAX_CONSECUTIVE_CLOUD_DOWNLOAD_FAILURES = 3
 
@@ -3106,6 +3128,13 @@ def save_provider_sync_manifest(root_path, manifest):
     return payload
 
 
+def synced_cloud_entry(manifest, relative_path):
+    """The manifest's description of the remote file that the local copy came from."""
+    entry = manifest["files"].get(relative_path)
+    entry = entry if isinstance(entry, dict) else {}
+    return entry.get("index_pending") or entry
+
+
 def prune_empty_cloud_dirs(start_path, root_path):
     root_real = os.path.realpath(root_path)
     current = os.path.realpath(start_path)
@@ -3144,7 +3173,7 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
     cloud = config.get("cloud") or {}
     connection = get_connected_provider_connection(provider, cloud.get("connection_id"))
     remote_root_path = normalize_virtual_path(cloud.get("remote_path") or "")
-    root_path = cloud.get("root_path") or managed_cloud_documents_root(index_name, connection["id"], remote_root_path)
+    root_path = provider_documents_root(index_name, cloud, connection)
     os.makedirs(root_path, exist_ok=True)
 
     remote_files = list_remote_files(connection, remote_root_path)
@@ -3288,21 +3317,23 @@ def sync_cloud_provider_to_local(index_name, config):
     return None
 
 
-def upload_provider_file_to_path(provider, connection, remote_file_path, local_path, content_type="application/octet-stream"):
+def upload_provider_file_to_path(provider, connection, remote_file_path, local_path,
+                                 content_type="application/octet-stream", synced_item_id=None):
     if provider == ONEDRIVE_CLOUD_PROVIDER:
         return upload_onedrive_file_to_path(connection, remote_file_path, local_path, content_type=content_type)
     if provider == GOOGLE_DRIVE_CLOUD_PROVIDER:
-        return upload_google_drive_file_to_path(connection, remote_file_path, local_path, content_type=content_type)
+        return upload_google_drive_file_to_path(connection, remote_file_path, local_path, content_type=content_type,
+                                                synced_item_id=synced_item_id)
     if provider == DROPBOX_CLOUD_PROVIDER:
         return upload_dropbox_file_to_path(connection, remote_file_path, local_path, content_type=content_type)
     return None
 
 
-def delete_provider_file_by_path(provider, connection, remote_file_path):
+def delete_provider_file_by_path(provider, connection, remote_file_path, synced_item_id=None):
     if provider == ONEDRIVE_CLOUD_PROVIDER:
         return delete_onedrive_file_by_path(connection, remote_file_path)
     if provider == GOOGLE_DRIVE_CLOUD_PROVIDER:
-        return delete_google_drive_file_by_path(connection, remote_file_path)
+        return delete_google_drive_file_by_path(connection, remote_file_path, synced_item_id)
     if provider == DROPBOX_CLOUD_PROVIDER:
         return delete_dropbox_file_by_path(connection, remote_file_path)
     return None
@@ -3331,7 +3362,18 @@ def sync_cloud_provider_document_update(index_name, metadata, local_path):
     if not remote_file_path:
         raise ValueError("Cloud document has no remote path")
     connection = get_connected_provider_connection(provider, cloud.get("connection_id"))
-    return upload_provider_file_to_path(provider, connection, remote_file_path, local_path, content_type="application/pdf")
+    root_path = provider_documents_root(index_name, cloud, connection)
+    manifest = load_provider_sync_manifest(root_path)
+    entry = synced_cloud_entry(manifest, metadata.get("cloud_relative_path"))
+    result = upload_provider_file_to_path(provider, connection, remote_file_path, local_path,
+                                          content_type="application/pdf",
+                                          synced_item_id=str(entry.get("remote_item_id") or ""))
+    new_item_id = (result or {}).get("remote_item_id")
+    if entry and new_item_id and new_item_id != entry.get("remote_item_id"):
+        # The file was gone in the cloud and has been created again.
+        entry["remote_item_id"] = new_item_id
+        save_provider_sync_manifest(root_path, manifest)
+    return result
 
 
 def delete_cloud_provider_document(index_name, metadata):
@@ -3347,7 +3389,10 @@ def delete_cloud_provider_document(index_name, metadata):
     if not remote_file_path:
         return None
     connection = get_connected_provider_connection(provider, cloud.get("connection_id"))
-    return delete_provider_file_by_path(provider, connection, remote_file_path)
+    root_path = provider_documents_root(index_name, cloud, connection)
+    entry = synced_cloud_entry(load_provider_sync_manifest(root_path), metadata.get("cloud_relative_path"))
+    return delete_provider_file_by_path(provider, connection, remote_file_path,
+                                        str(entry.get("remote_item_id") or ""))
 
 
 def sync_low_data_preview_to_provider(index_name, config, cache_path):
@@ -3821,6 +3866,12 @@ def ensure_document_metadata(index_name, ix=None):
                     if inferred:
                         documents[doc_id] = inferred
                         changed = True
+                elif documents[doc_id]["source"] == "standalone" and any(
+                        stored_doc.get(field) and documents[doc_id][field] != stored_doc[field]
+                        for field in ("title", "path")):
+                    # The PDF was renamed. Its virtual path and years come from the name, too.
+                    documents[doc_id] = infer_metadata_from_index_document(index_name, stored_doc)
+                    changed = True
                 else:
                     existing = dict(documents[doc_id])
                     for field in ("title", "path", "years"):
@@ -10665,8 +10716,6 @@ def admin_create_remote_rebuild():
         obstacle = remote_rebuild_obstacle(index_name)
         if obstacle:
             raise ValueError(obstacle)
-        if remote_worker_store.active_job_for_index(index_name):
-            raise ValueError("A remote rebuild of this index is already queued or running.")
         files = list_index_pdf_files(index_name)
         if not files:
             live = open_live_index(index_name)
@@ -10875,7 +10924,7 @@ def queue_remote_result(job, worker_name):
     update_task_status(job["task_id"], REMOTE_TASK_WAITING, message="The new index is ready. Waiting to apply it...",
                        index_name=job["index_name"],
                        result={"action": "remote_rebuild", "job_id": job["id"], "worker": worker_name})
-    task_queue.enqueue(job["index_name"], apply_remote_rebuild, job["id"], worker_name)
+    task_queue.enqueue(job["index_name"], apply_remote_rebuild, job, worker_name)
 
 
 @app.route("/worker/jobs/<job_id>/result", methods=["PUT"])
@@ -10915,9 +10964,13 @@ def remote_worker_upload_result(job_id):
                     return remote_job_lost()
                 remove_remote_job_files(job_id)
                 staging = os.path.join(REMOTE_WORKER_STAGING_FOLDER, job_id)
-                os.makedirs(staging)
-                os.replace(upload_path, os.path.join(staging, REMOTE_WORKER_RESULT_NAME))
-                remote_worker_store.update_job(job_id, state="uploaded", worker_name=worker["name"])
+                try:
+                    os.makedirs(staging)
+                    os.replace(upload_path, os.path.join(staging, REMOTE_WORKER_RESULT_NAME))
+                    remote_worker_store.update_job(job_id, state="uploaded", worker_name=worker["name"])
+                except BaseException:
+                    remove_remote_job_files(job_id)
+                    raise
                 queue_remote_result(job, worker["name"])
         finally:
             if os.path.exists(upload_path):
@@ -10945,7 +10998,8 @@ def validate_remote_index(index_dir, summary, job, manifest):
         # Each file once, so the result cannot have more documents than the job.
         name = files.pop(document.get("file"), None) if isinstance(document, dict) else None
         doc_id = document.get("id") if name else None
-        if not name or not isinstance(doc_id, str) or doc_id in expected:
+        # The id of an uploaded PDF is the hash of its text. Cloud documents have other ids.
+        if not name or not isinstance(doc_id, str) or not re.fullmatch(r"[0-9a-f]{64}", doc_id) or doc_id in expected:
             raise ValueError("The result summary lists unexpected documents")
         expected[doc_id] = (name, os.path.join(pdf_folder, name))
     schema = create_index_schema()
@@ -11061,7 +11115,9 @@ def apply_remote_changes(ix, job, manifest, summary):
                 taken_ids.add(document["id"])
                 indexed += 1
             for docnum in cloud_documents:
-                keep_live_document(docnum)
+                if not keep_live_document(docnum):
+                    raise ValueError(f"The cloud document {live.document(docnum)['title']} has the same id as an "
+                                     "uploaded PDF. Rebuild the index on the server")
             writer.commit()
         except BaseException:
             if not writer.is_closed:
@@ -11073,24 +11129,25 @@ def apply_remote_changes(ix, job, manifest, summary):
             live.close()
 
 
-def apply_remote_rebuild(job_id, worker_name):
+def apply_remote_rebuild(job, worker_name):
     """
     Runs in the index's task queue, so no other write to this index runs at the
     same time. Validates the worker's index, applies the changes made on the
     server since the job started, then installs it as the next index generation.
     Until then the live index stays untouched.
+
+    Whatever goes wrong, the job and its task end here: a deploy waits for the task,
+    and an unfinished job blocks the next rebuild.
     """
+    job_id, index_name, task_id = job["id"], job["index_name"], job["task_id"]
     staging = os.path.join(REMOTE_WORKER_STAGING_FOLDER, job_id)
-    job = remote_worker_store.update_job(job_id, expected_states=("uploaded",), state="applying")
-    if job is None:  # The worker was removed.
-        remove_remote_job_files(job_id)
-        return
-    index_name, task_id = job["index_name"], job["task_id"]
     index_path = os.path.join(INDEX_FOLDER, index_name)
     installed = False
-    update_task_status(task_id, "processing", message="Applying the new index...", index_name=index_name,
-                       result={"action": "remote_rebuild", "job_id": job_id, "worker": worker_name})
     try:
+        if remote_worker_store.update_job(job_id, expected_states=("uploaded",), state="applying") is None:
+            return  # The worker was removed.
+        update_task_status(task_id, "processing", message="Applying the new index...", index_name=index_name,
+                           result={"action": "remote_rebuild", "job_id": job_id, "worker": worker_name})
         obstacle = remote_rebuild_obstacle(index_name)
         if obstacle:
             raise ValueError(obstacle.rstrip("."))
@@ -11134,11 +11191,11 @@ def apply_remote_rebuild(job_id, worker_name):
         }
         update_task_status(task_id, "done", message=f"Remote rebuild by '{worker_name}' completed.",
                            result=result, index_name=index_name)
-        remote_worker_store.finish_job(job_id, "done")
+        remote_worker_store.settle_job(job_id, "done")
         logger.info("Remote rebuild of '%s' by '%s' is live (job %s).", index_name, worker_name, job_id)
     except Exception as error:
         logger.error("Applying remote rebuild %s failed: %s", job_id, error, exc_info=True)
-        remote_worker_store.finish_job(job_id, "failed", str(error))
+        remote_worker_store.settle_job(job_id, "failed", str(error))
         if installed:
             message = f"The new index is live, but a later step failed: {error}. Run 'verify' to finish."
         else:
@@ -11162,7 +11219,7 @@ def recover_remote_worker_jobs_on_startup():
                 keep.add(job["id"])
                 queue_remote_result(job, job.get("worker_name") or "")
             elif job["state"] in ("uploaded", "applying"):
-                remote_worker_store.finish_job(job["id"], "failed", "The server restarted while applying the result.")
+                remote_worker_store.settle_job(job["id"], "failed", "The server restarted while applying the result.")
                 fail_remote_job_task(job, "Remote rebuild failed: the server restarted while applying the result.")
             elif job["state"] == "queued":
                 update_task_status(job["task_id"], REMOTE_TASK_WAITING, message="Waiting for a remote worker...",

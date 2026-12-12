@@ -2538,14 +2538,14 @@ def test_api_cloud_provider_update_and_delete_use_remote_cloud_path(
     monkeypatch.setattr(
         backend_module,
         upload_func,
-        lambda connection, remote_path, local_path, content_type="application/octet-stream": uploads.append(
+        lambda connection, remote_path, local_path, content_type="application/octet-stream", **_kwargs: uploads.append(
             (remote_path, local_path, content_type)
         ) or {"remote_path": remote_path},
     )
     monkeypatch.setattr(
         backend_module,
         delete_func,
-        lambda connection, remote_path: deletes.append(remote_path) or {"remote_path": remote_path, "deleted": True},
+        lambda connection, remote_path, *_args: deletes.append(remote_path) or {"remote_path": remote_path, "deleted": True},
     )
     local_pdf = tmp_path / "updated.pdf"
     write_text_pdf(local_pdf, "updated document")
@@ -3830,25 +3830,147 @@ def test_sync_released_by_the_coordinator_still_continues_after_a_restart(mirror
                      ("task_finished", [])]
 
 
+@pytest.fixture
+def drive_index(backend_module, monkeypatch):
+    """A Google Drive index. The test controls the items in the (only) folder."""
+    class Drive:
+        items, broken, downloads, changes = [], set(), [], []
+        document = {"source": "cloud", "cloud_relative_path": "a.pdf"}
+
+        def sync(self):
+            self.downloads.clear()
+            return module.sync_google_drive_connection_folder("test_index", module.load_index_config("test_index"))
+
+        def delete(self):
+            self.changes.clear()
+            module.delete_cloud_provider_document("test_index", self.document)
+            return self.changes
+
+        def edit(self):
+            self.changes.clear()
+            module.sync_cloud_provider_document_update("test_index", self.document, __file__)
+            return self.changes
+
+    module, drive = backend_module, Drive()
+
+    class Answer:
+        headers = {"Location": "https://upload"}
+        status_code, content = 200, b"x"
+
+        def json(self):
+            method, endpoint = drive.changes[-1]
+            return {"id": "new" if method == "POST" else endpoint.split("/files/")[1].split("?")[0]}
+
+    def request(_connection, method, endpoint, **_kwargs):
+        drive.changes.append((method, endpoint.replace(module.GOOGLE_DRIVE_UPLOAD_BASE_URL, "").split("?")[0]))
+        return Answer()
+
+    def download(_connection, item, path):
+        if item["remote_item_id"] in drive.broken:
+            raise RuntimeError("busy")
+        drive.downloads.append(item["remote_item_id"])
+        write_text_pdf(Path(path), item["remote_item_id"])
+
+    def children(_connection, query, _fields):
+        return [] if "'root' in parents" not in query else list(drive.items)
+
+    monkeypatch.setattr(module, "google_drive_list_files", children)
+    monkeypatch.setattr(module, "google_drive_folder_path", lambda *_args, **_kwargs: {"id": "root"})
+    monkeypatch.setattr(module, "google_drive_request", request)
+    monkeypatch.setattr(module, "get_google_drive_provider_config", lambda *_args: {"request_timeout_seconds": 1})
+    monkeypatch.setattr(module.requests, "put", lambda *_args, **_kwargs: Answer())
+    monkeypatch.setattr(module, "download_google_drive_file", download)
+    monkeypatch.setattr(module, "get_connected_provider_connection", lambda *_args: {"id": "connection"})
+    module.save_index_config("test_index", {"mode": "cloud", "cloud": {
+        "provider": "google_drive", "connection_id": "connection", "remote_path": "Tracked",
+        "sync_enabled": False}}, validate=False)
+    return drive
+
+
+def drive_item(item_id, modified="2026-01-01", mime_type="application/pdf"):
+    return {"id": item_id, "name": "a.pdf", "mimeType": mime_type, "modifiedTime": modified}
+
+
 @pytest.mark.parametrize("times", [("2026-01-01", "2026-03-01", "2026-02-01"), ("2026-01-01",) * 3])
-def test_google_drive_changes_the_file_that_the_sync_took(backend_module, monkeypatch, times):
-    """With several files of the same name, a deletion must not hit another one."""
-    files = [{"id": f"id-{number}", "name": "a.pdf", "mimeType": "application/pdf", "modifiedTime": time}
-             for number, time in enumerate(times, 1)]
-    monkeypatch.setattr(backend_module, "google_drive_list_files", lambda *_args: list(files))
-    monkeypatch.setattr(backend_module, "google_drive_folder_path", lambda *_args, **_kwargs: {"id": "root"})
-    downloads, deletions = [], []
-    monkeypatch.setattr(backend_module, "get_connected_provider_connection", lambda *_args: {"id": "connection"})
-    backend_module.sync_api_provider_connection_folder(
-        "test_index", {"cloud": {"root_path": str(backend_module.MANAGED_CLOUD_FOLDER)}}, "google_drive",
-        backend_module.list_google_drive_pdf_files,
-        lambda _connection, item, _path: downloads.append(item["remote_item_id"]))
-    monkeypatch.setattr(backend_module, "google_drive_request",
-                        lambda _connection, method, endpoint, **_kwargs: deletions.append((method, endpoint)))
-    backend_module.delete_google_drive_file_by_path({}, "a.pdf")
-    assert deletions == [("DELETE", f"/files/{downloads[0]}")]
-    assert len(downloads) == 1
-    assert downloads == (["id-2"] if len(set(times)) > 1 else ["id-3"])
+def test_google_drive_changes_the_file_that_the_sync_took(drive_index, times):
+    """With several files of the same name, an edit or a deletion must not hit another one."""
+    drive_index.items = [drive_item(f"id-{number}", time) for number, time in enumerate(times, 1)]
+    drive_index.sync()
+    taken = "id-2" if len(set(times)) > 1 else "id-3"
+    assert drive_index.downloads == [taken]
+    assert drive_index.edit() == [("PATCH", f"/files/{taken}")]
+    assert drive_index.delete() == [("DELETE", f"/files/{taken}")]
+
+
+def test_google_drive_changes_the_synced_file_if_a_newer_one_was_not_downloaded(drive_index):
+    drive_index.items = [drive_item("old")]
+    drive_index.sync()
+    drive_index.items.append(drive_item("newer", "2026-02-01"))
+    drive_index.broken = {"newer"}
+    assert len(drive_index.sync()["failed_downloads"]) == 1
+    assert drive_index.edit() == [("PATCH", "/files/old")]
+    assert drive_index.delete() == [("DELETE", "/files/old")]
+
+
+def test_google_drive_never_changes_a_folder_with_the_name_of_a_pdf(drive_index):
+    folder = drive_item("folder", "2026-02-01", "application/vnd.google-apps.folder")
+    drive_index.items = [drive_item("pdf"), folder]
+    drive_index.sync()
+    assert drive_index.edit() == [("PATCH", "/files/pdf")]
+    assert drive_index.delete() == [("DELETE", "/files/pdf")]
+    drive_index.items = [folder]
+    assert drive_index.delete() == []
+
+
+def test_google_drive_does_not_change_a_file_that_replaced_the_synced_one(drive_index):
+    drive_index.items = [drive_item("old")]
+    drive_index.sync()
+    drive_index.items = [drive_item("replacement")]
+    for change in (drive_index.edit, drive_index.delete):
+        with pytest.raises(RuntimeError, match="replaced"):
+            change()
+        assert drive_index.changes == []
+    drive_index.sync()
+    assert drive_index.delete() == [("DELETE", "/files/replacement")]
+
+
+def test_google_drive_without_a_synced_id_needs_a_unique_name(drive_index):
+    drive_index.items = [drive_item("one"), drive_item("two")]
+    with pytest.raises(RuntimeError, match="several files"):
+        drive_index.delete()
+    assert drive_index.changes == []
+    drive_index.items.pop()
+    assert drive_index.delete() == [("DELETE", "/files/one")]
+
+
+def test_google_drive_file_created_again_by_an_edit_can_be_edited_again(drive_index):
+    drive_index.items = [drive_item("old")]
+    drive_index.sync()
+    drive_index.items = []
+    assert drive_index.edit() == [("POST", "/files")]
+    drive_index.items = [drive_item("new")]
+    assert drive_index.edit() == [("PATCH", "/files/new")]
+
+
+def test_renamed_pdf_gets_a_new_virtual_path_and_years(backend_module):
+    folder = Path(backend_module.PDF_FOLDER) / "test_index"
+    write_text_pdf(folder / "2024_original.pdf", "Angebot")
+    backend_module.add_to_index("test_index", str(folder / "2024_original.pdf"), "2024_original.pdf")
+    entry, = backend_module.ensure_document_metadata("test_index")["documents"].values()
+    assert (entry["virtual_path"], entry["years"]) == (
+        backend_module.build_standalone_virtual_path("2024_original.pdf"), "2024")
+
+    (folder / "2024_original.pdf").rename(folder / "renamed.pdf")
+    ix, _ = backend_module.create_or_open_index("test_index", check_access=False)
+    document = backend_module.build_index_document(str(folder / "renamed.pdf"), "renamed.pdf")
+    writer = ix.writer()
+    writer.update_document(**backend_module.index_document_for_schema(ix, document))
+    writer.commit()
+    renamed, = backend_module.ensure_document_metadata("test_index")["documents"].values()
+    assert renamed["id"] == entry["id"]
+    assert (renamed["title"], renamed["virtual_path"], renamed["years"]) == (
+        "renamed.pdf", backend_module.build_standalone_virtual_path("renamed.pdf"), [])
+    assert renamed["path"] == str(folder / "renamed.pdf")
 
 
 def test_two_cloud_files_with_the_same_name(mirrored_index, monkeypatch):

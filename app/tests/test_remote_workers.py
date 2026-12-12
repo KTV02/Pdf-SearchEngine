@@ -619,7 +619,7 @@ def test_worker_that_calls_everything_a_duplicate_loses_nothing(remote, tmp_path
         remote.module.add_to_index("test_index", str(index_folder(tmp_path) / name), name)
     original = remote_worker.build_index_document
     monkeypatch.setattr(remote_worker, "build_index_document",
-                        lambda *args, **kwargs: dict(original(*args, **kwargs), id="same", content=""))
+                        lambda *args, **kwargs: dict(original(*args, **kwargs), id="0" * 64, content=""))
     _, client = remote.add_worker()
     assert rebuild(remote, tmp_path, client)["status"] == "done"
     assert "b.pdf" in found_titles(remote, "Beta")
@@ -1033,3 +1033,119 @@ def test_hybrid_rebuild_stops_if_the_current_index_is_missing(remote, tmp_path):
     task = rebuild(remote, tmp_path, client)
     assert task["status"] == "failed"
     assert "cloud documents cannot be kept" in task["message"]
+
+
+@pytest.mark.parametrize("forged", ["cloud-" + "0" * 64, "0" * 63, "A" * 64, "0" * 64 + "\n"])
+def test_result_may_only_contain_ids_of_uploaded_pdfs(remote, tmp_path, monkeypatch, forged):
+    import remote_worker
+
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    remote.module.add_to_index("test_index", str(index_folder(tmp_path) / "a.pdf"), "a.pdf")
+    original = remote_worker.build_index_document
+    monkeypatch.setattr(remote_worker, "build_index_document",
+                        lambda *args, **kwargs: dict(original(*args, **kwargs), id=forged))
+    _, client = remote.add_worker()
+    task = rebuild(remote, tmp_path, client)
+    assert (task["status"], "unexpected documents" in task["message"]) == ("failed", True)
+    assert found_titles(remote, "Alpha") == ["a.pdf"]
+
+
+def test_uploaded_pdf_cannot_take_the_place_of_a_cloud_document(remote, tmp_path, monkeypatch):
+    module = remote.module
+    cloud_root = tmp_path / "cloud"
+    write_text_pdf(cloud_root / "cloud.pdf", "Wolke gemeinsam")
+    write_text_pdf(index_folder(tmp_path) / "local.pdf", "Lokal gemeinsam")
+    module.save_index_config("test_index", {"mode": "hybrid", "cloud": {
+        "provider": "mounted_folder", "root_path": str(cloud_root), "sync_enabled": False}}, validate=False)
+    local_id = module.build_index_document(str(index_folder(tmp_path) / "local.pdf"), "local.pdf")["id"]
+    # A cloud document with the id of an uploaded PDF.
+    monkeypatch.setattr(module, "validate_index_config_for_save", lambda _config: None)
+    monkeypatch.setattr(module, "make_cloud_document_id", lambda *_args: local_id)
+    module.run_cloud_sync_task("test_index", "sync", "test")
+    assert found_titles(remote, "gemeinsam") == ["cloud.pdf"]
+    _, client = remote.add_worker()
+    task = rebuild(remote, tmp_path, client)
+    assert (task["status"], "same id" in task["message"]) == ("failed", True)
+    assert found_titles(remote, "gemeinsam") == ["cloud.pdf"]
+
+
+@pytest.mark.parametrize("full_from", ["applying", "extracting"])
+def test_full_disk_ends_the_job_and_its_task(remote, tmp_path, monkeypatch, full_from):
+    """A deploy waits for the task, and an unfinished job blocks the next rebuild."""
+    module, store = remote.module, remote.module.remote_worker_store
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    module.add_to_index("test_index", str(index_folder(tmp_path) / "a.pdf"), "a.pdf")
+    _, client = remote.add_worker()
+    save, update_job, extract = store._save, store.update_job, module.extract_index_archive
+
+    def no_space(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    def update(job_id, **kwargs):
+        if kwargs.get("state") == "applying" and full_from == "applying":
+            monkeypatch.setattr(store, "_save", no_space)
+        return update_job(job_id, **kwargs)
+
+    def extract_on_full_disk(*_args, **_kwargs):
+        monkeypatch.setattr(store, "_save", no_space)
+        no_space()
+
+    monkeypatch.setattr(store, "update_job", update)
+    if full_from == "extracting":
+        monkeypatch.setattr(module, "extract_index_archive", extract_on_full_disk)
+    task = rebuild(remote, tmp_path, client)
+    assert (task["status"], "No space left" in task["message"]) == ("failed", True)
+    assert found_titles(remote, "Alpha") == ["a.pdf"]
+    assert [job["state"] for job in store.list_jobs()] == ["failed"]
+
+    # There is space again: nothing is in the way of the next rebuild.
+    monkeypatch.setattr(store, "_save", save)
+    monkeypatch.setattr(store, "update_job", update_job)
+    monkeypatch.setattr(module, "extract_index_archive", extract)
+    assert rebuild(remote, tmp_path, client)["status"] == "done"
+    with open(store.path, encoding="utf-8") as handle:
+        assert sorted(job["state"] for job in json.load(handle)["jobs"].values()) == ["done", "failed"]
+    assert store._settled == {}
+
+
+def test_upload_that_cannot_be_accepted_leaves_no_file(remote, tmp_path, monkeypatch):
+    store = remote.module.remote_worker_store
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    _, client = remote.add_worker()
+    remote.start_rebuild()
+    job = claim(client)
+
+    def no_space(*_args):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(store, "_save", no_space)
+    with pytest.raises(Exception):
+        client.job_request(job, "PUT", "result", data=b"x")
+    assert os.listdir(remote.module.REMOTE_WORKER_STAGING_FOLDER) == []
+
+
+def test_two_rebuild_requests_at_once_create_one_job(remote, tmp_path, monkeypatch):
+    module = remote.module
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    both, list_files = threading.Barrier(2), module.list_index_pdf_files
+
+    def list_together(index_name):
+        files = list_files(index_name)
+        both.wait(timeout=10)
+        return files
+
+    monkeypatch.setattr(module, "list_index_pdf_files", list_together)
+    codes = []
+
+    def request():
+        codes.append(module.app.test_client().post("/admin/remote-workers/jobs", json={"index_name": "test_index"},
+                                                   headers=BYPASS_HEADERS).status_code)
+
+    threads = [threading.Thread(target=request) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(codes) == [202, 400]
+    assert len(module.remote_worker_store.list_jobs()) == 1
+    assert len(os.listdir(module.remote_worker_store.jobs_dir)) == 1
