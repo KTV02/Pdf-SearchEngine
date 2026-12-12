@@ -55,7 +55,8 @@ from contextlib import contextmanager
 from functools import lru_cache, wraps
 from werkzeug.exceptions import HTTPException
 from werkzeug.wsgi import ClosingIterator
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from werkzeug.datastructures import MultiDict
 import subprocess
 from convert_folder import convert_pdf_to_searchable
@@ -1759,6 +1760,57 @@ def complete_dropbox_login(state, code=None, error=None, error_description=None)
     return cloud_login_result_page("Dropbox login", "Dropbox is connected.", ok=True)
 
 
+cloud_token_refresh_locks = defaultdict(threading.Lock)
+
+
+def cloud_access_token(connection):
+    return ((connection or {}).get("token") or {}).get("access_token")
+
+
+def cloud_token_is_fresh(connection):
+    expires_at = parse_utc_datetime((connection.get("token") or {}).get("expires_at"))
+    return bool(expires_at) and (expires_at - datetime.utcnow()).total_seconds() > 300
+
+
+def one_token_refresh_at_a_time(refresh):
+    """
+    Several syncs can share a connection. Only one of them renews its token; the
+    others wait and use the new one.
+    """
+    @wraps(refresh)
+    def wrapper(connection, force=False):
+        if (
+            not isinstance(connection, dict)
+            or (not force and connection.get("status") == "connected" and cloud_token_is_fresh(connection))
+        ):
+            return refresh(connection, force=force)
+
+        lock = cloud_token_refresh_locks[str(connection.get("id"))]
+        # A sync may hold the lock for minutes while the provider is unavailable.
+        if not lock.acquire(timeout=CLOUD_RETRY_MAX_WAIT_IN_REQUEST_SECONDS if has_request_context() else -1):
+            raise RuntimeError("The cloud login is being renewed, which is temporarily delayed. Try again later.")
+        try:
+            stored = get_cloud_connection(connection.get("id"))
+            if stored and cloud_access_token(stored) != cloud_access_token(connection):
+                connection, force = stored, False
+            return refresh(connection, force=force)
+        finally:
+            lock.release()
+    return wrapper
+
+
+def save_failed_token_refresh(connection, response):
+    """Remember why the refresh failed, unless the user has logged in again meanwhile."""
+    message = graph_error_message(response)
+    connection["status"] = "connected" if cloud_response_error_is_retryable(response, message) else "failed"
+    connection["last_error"] = message
+    stored = get_cloud_connection(connection.get("id"))
+    if not stored or cloud_access_token(stored) == cloud_access_token(connection):
+        upsert_cloud_connection(connection)
+    return message
+
+
+@one_token_refresh_at_a_time
 def refresh_onedrive_token_if_needed(connection, force=False):
     connection = normalize_cloud_connection(connection)
     if not connection or connection.get("provider") != ONEDRIVE_CLOUD_PROVIDER:
@@ -1773,8 +1825,7 @@ def refresh_onedrive_token_if_needed(connection, force=False):
 
     provider_config = get_onedrive_provider_config(connection)
     token = connection.get("token") or {}
-    expires_at = parse_utc_datetime(token.get("expires_at"))
-    if not force and expires_at and (expires_at - datetime.utcnow()).total_seconds() > 300:
+    if not force and cloud_token_is_fresh(connection):
         if revived_retryable_failure:
             connection["last_error"] = None
             return upsert_cloud_connection(connection)
@@ -1784,7 +1835,7 @@ def refresh_onedrive_token_if_needed(connection, force=False):
     if not refresh_token:
         raise ValueError("OneDrive connection must be reconnected because no refresh token is available")
 
-    response = requests.post(
+    response = send_cloud_request(lambda: requests.post(
         microsoft_token_url(provider_config),
         data={
             "client_id": require_onedrive_client_id(provider_config),
@@ -1793,13 +1844,10 @@ def refresh_onedrive_token_if_needed(connection, force=False):
             "scope": provider_config["scopes"],
         },
         timeout=provider_config["request_timeout_seconds"],
-    )
+    ))
     if response.status_code >= 400:
-        message = graph_error_message(response)
-        connection["status"] = "connected" if cloud_response_error_is_retryable(response, message) else "failed"
-        connection["last_error"] = message
-        upsert_cloud_connection(connection)
-        raise RuntimeError(f"Unable to refresh OneDrive connection: {connection['last_error']}")
+        message = save_failed_token_refresh(connection, response)
+        raise RuntimeError(f"Unable to refresh OneDrive connection: {message}")
 
     connection["token"] = normalize_onedrive_token_payload(
         response.json(),
@@ -1822,6 +1870,7 @@ def get_connected_onedrive_connection(connection_id):
     return refresh_onedrive_token_if_needed(connection)
 
 
+@one_token_refresh_at_a_time
 def refresh_google_drive_token_if_needed(connection, force=False):
     connection = normalize_cloud_connection(connection)
     if not connection or connection.get("provider") != GOOGLE_DRIVE_CLOUD_PROVIDER:
@@ -1836,8 +1885,7 @@ def refresh_google_drive_token_if_needed(connection, force=False):
 
     provider_config = get_google_drive_provider_config(connection)
     token = connection.get("token") or {}
-    expires_at = parse_utc_datetime(token.get("expires_at"))
-    if not force and expires_at and (expires_at - datetime.utcnow()).total_seconds() > 300:
+    if not force and cloud_token_is_fresh(connection):
         if revived_retryable_failure:
             connection["last_error"] = None
             return upsert_cloud_connection(connection)
@@ -1855,17 +1903,14 @@ def refresh_google_drive_token_if_needed(connection, force=False):
     if provider_config.get("client_secret"):
         data["client_secret"] = provider_config["client_secret"]
 
-    response = requests.post(
+    response = send_cloud_request(lambda: requests.post(
         GOOGLE_OAUTH_TOKEN_URL,
         data=data,
         timeout=provider_config["request_timeout_seconds"],
-    )
+    ))
     if response.status_code >= 400:
-        message = graph_error_message(response)
-        connection["status"] = "connected" if cloud_response_error_is_retryable(response, message) else "failed"
-        connection["last_error"] = message
-        upsert_cloud_connection(connection)
-        raise RuntimeError(f"Unable to refresh Google Drive connection: {connection['last_error']}")
+        message = save_failed_token_refresh(connection, response)
+        raise RuntimeError(f"Unable to refresh Google Drive connection: {message}")
 
     connection["token"] = normalize_google_drive_token_payload(
         response.json(),
@@ -1878,6 +1923,7 @@ def refresh_google_drive_token_if_needed(connection, force=False):
     return upsert_cloud_connection(connection)
 
 
+@one_token_refresh_at_a_time
 def refresh_dropbox_token_if_needed(connection, force=False):
     connection = normalize_cloud_connection(connection)
     if not connection or connection.get("provider") != DROPBOX_CLOUD_PROVIDER:
@@ -1892,8 +1938,7 @@ def refresh_dropbox_token_if_needed(connection, force=False):
 
     provider_config = get_dropbox_provider_config(connection)
     token = connection.get("token") or {}
-    expires_at = parse_utc_datetime(token.get("expires_at"))
-    if not force and expires_at and (expires_at - datetime.utcnow()).total_seconds() > 300:
+    if not force and cloud_token_is_fresh(connection):
         if revived_retryable_failure:
             connection["last_error"] = None
             return upsert_cloud_connection(connection)
@@ -1911,17 +1956,14 @@ def refresh_dropbox_token_if_needed(connection, force=False):
     if provider_config.get("app_secret"):
         data["client_secret"] = provider_config["app_secret"]
 
-    response = requests.post(
+    response = send_cloud_request(lambda: requests.post(
         DROPBOX_TOKEN_URL,
         data=data,
         timeout=provider_config["request_timeout_seconds"],
-    )
+    ))
     if response.status_code >= 400:
-        message = graph_error_message(response)
-        connection["status"] = "connected" if cloud_response_error_is_retryable(response, message) else "failed"
-        connection["last_error"] = message
-        upsert_cloud_connection(connection)
-        raise RuntimeError(f"Unable to refresh Dropbox connection: {connection['last_error']}")
+        message = save_failed_token_refresh(connection, response)
+        raise RuntimeError(f"Unable to refresh Dropbox connection: {message}")
 
     connection["token"] = normalize_dropbox_token_payload(
         response.json(),
@@ -1994,6 +2036,124 @@ def cloud_response_error_is_retryable(response, message=""):
     except (TypeError, ValueError):
         status_code = 0
     return status_code == 429 or status_code >= 500 or cloud_error_message_is_retryable(message)
+
+
+# Waits between attempts after a temporary cloud error. A request that a user
+# waits for in the browser is repeated once only.
+CLOUD_RETRY_DELAYS_SECONDS = (2, 5, 15, 30, 60, 120)
+CLOUD_RETRY_MAX_WAIT_SECONDS = 300
+CLOUD_RETRY_MAX_WAIT_IN_REQUEST_SECONDS = 5
+
+
+def cloud_retry_delays():
+    return CLOUD_RETRY_DELAYS_SECONDS[:1] if has_request_context() else CLOUD_RETRY_DELAYS_SECONDS
+
+
+def cloud_response_is_temporary_failure(response):
+    """Whether the same request may succeed a little later."""
+    status_code = response.status_code
+    if status_code < 400 or status_code == 401:
+        return False
+    if status_code in {408, 429, 500, 502, 503, 504}:
+        return True
+    message = graph_error_message(response).strip().lower()
+    if status_code == 403:
+        # Google Drive reports its rate limits this way.
+        return "rate limit" in message
+    # Microsoft Graph reports some temporary problems as "UnknownError" only.
+    return status_code != 404 and message == "unknownerror"
+
+
+class CloudRequestError(RuntimeError):
+    """The provider answered with an error."""
+
+    def __init__(self, provider_name, response):
+        super().__init__(f"{provider_name} request failed (HTTP {response.status_code}): {graph_error_message(response)}")
+        # True if the error is about the requested item, e.g. a blocked file, and
+        # says nothing about the connection or other items.
+        self.concerns_one_item = (
+            400 <= response.status_code < 500
+            and response.status_code != 401
+            and not cloud_response_is_temporary_failure(response)
+        )
+
+
+def retry_after_seconds(response):
+    """The wait that the provider asks for, as seconds or as a date."""
+    value = str((response.headers or {}).get("Retry-After") or "").strip()
+    if value.isdigit():
+        return int(value)
+    try:
+        until = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return 0
+    if until.tzinfo is None:
+        until = until.replace(tzinfo=timezone.utc)
+    return max(0, math.ceil((until - datetime.now(timezone.utc)).total_seconds()))
+
+
+def send_cloud_request(send, repeatable=True):
+    """
+    Call `send()` and repeat it after temporary errors. Returns the last response,
+    also if it is still an error, or raises the last connection error.
+
+    A change addressed by path is not `repeatable`, whatever the error was: somebody
+    else may put a new file there while we wait.
+    """
+    in_request = has_request_context()
+    longest_wait = CLOUD_RETRY_MAX_WAIT_IN_REQUEST_SECONDS if in_request else CLOUD_RETRY_MAX_WAIT_SECONDS
+    for delay in (*cloud_retry_delays(), None):
+        try:
+            response = send()
+        except (requests.ConnectionError, requests.Timeout) as error:
+            # After a timeout, the user has waited long enough.
+            if delay is None or not repeatable or (in_request and isinstance(error, requests.Timeout)):
+                raise
+            reason = type(error).__name__
+        else:
+            if delay is None or not repeatable or not cloud_response_is_temporary_failure(response):
+                return response
+            delay = max(delay, retry_after_seconds(response))
+            if delay > longest_wait:
+                # Asking again earlier than the provider wants makes it worse.
+                return response
+            reason = f"HTTP {response.status_code}"
+            response.close()
+        logger.warning("Temporary cloud error (%s), trying again in %d s", reason, delay)
+        time.sleep(delay)
+
+
+def current_cloud_connection(connection):
+    """
+    The stored state of a connection. A long sync holds the connection it started
+    with; without this, every request after the first hour would renew the token.
+    """
+    connection_id = connection.get("id") if isinstance(connection, dict) else None
+    return get_cloud_connection(connection_id) or connection
+
+
+def save_cloud_download(open_response, local_path, temp_prefix):
+    """Stream a download into `local_path`, and start again if it is interrupted."""
+    os.makedirs(os.path.dirname(local_path), exist_ok=True)
+    for delay in (*cloud_retry_delays(), None):
+        response = open_response()
+        fd, temp_path = tempfile.mkstemp(prefix=temp_prefix, suffix=".tmp", dir=os.path.dirname(local_path))
+        try:
+            with os.fdopen(fd, "wb") as f:
+                for chunk in response.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        f.write(chunk)
+            os.replace(temp_path, local_path)
+            return
+        except requests.RequestException as error:
+            if delay is None:
+                raise
+            logger.warning("Cloud download interrupted (%s), trying again in %d s", type(error).__name__, delay)
+        finally:
+            response.close()
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+        time.sleep(delay)
 
 
 def cloud_connection_can_retry(connection):
@@ -2078,7 +2238,8 @@ def onedrive_item_id_endpoint(item_id, suffix=""):
 
 def microsoft_graph_request(connection, method, endpoint, **kwargs):
     response = None
-    refreshed_connection = refresh_onedrive_token_if_needed(connection)
+    repeatable = method == "GET"
+    refreshed_connection = refresh_onedrive_token_if_needed(current_cloud_connection(connection))
     provider_config = get_onedrive_provider_config(refreshed_connection)
     request_headers = dict(kwargs.pop("headers", {}) or {})
     request_timeout = kwargs.pop("timeout", provider_config["request_timeout_seconds"])
@@ -2087,12 +2248,15 @@ def microsoft_graph_request(connection, method, endpoint, **kwargs):
         headers = dict(request_headers)
         headers["Authorization"] = f"Bearer {token.get('access_token')}"
         url = endpoint if str(endpoint).startswith("http") else f"{MICROSOFT_GRAPH_BASE_URL}{endpoint}"
-        response = requests.request(
-            method,
-            url,
-            headers=headers,
-            timeout=request_timeout,
-            **kwargs,
+        response = send_cloud_request(
+            lambda: requests.request(
+                method,
+                url,
+                headers=headers,
+                timeout=request_timeout,
+                **kwargs,
+            ),
+            repeatable=repeatable,
         )
         if response.status_code != 401 or attempt == 1:
             break
@@ -2102,7 +2266,7 @@ def microsoft_graph_request(connection, method, endpoint, **kwargs):
         provider_config = get_onedrive_provider_config(refreshed_connection)
 
     if response.status_code >= 400:
-        raise RuntimeError(f"Microsoft Graph request failed: {graph_error_message(response)}")
+        raise CloudRequestError("Microsoft Graph", response)
     return response
 
 
@@ -2114,12 +2278,23 @@ def microsoft_graph_json(connection, method, endpoint, **kwargs):
     return payload if isinstance(payload, dict) else {}
 
 
+def cloud_listing_page(payload, key):
+    """
+    The entries of one page. Files that are missing in a listing are removed from
+    the index, so an answer without entries must not count as an empty folder.
+    """
+    entries = payload.get(key)
+    if not isinstance(entries, list):
+        raise RuntimeError("The cloud provider returned an incomplete file list")
+    return entries
+
+
 def onedrive_list_children(connection, remote_folder_path):
     endpoint = onedrive_path_endpoint(remote_folder_path, "/children")
     children = []
     while endpoint:
         payload = microsoft_graph_json(connection, "GET", endpoint)
-        children.extend(payload.get("value") or [])
+        children.extend(cloud_listing_page(payload, "value"))
         endpoint = payload.get("@odata.nextLink")
     return children
 
@@ -2173,6 +2348,9 @@ def list_onedrive_pdf_files(connection, remote_root_path):
             name = str(child.get("name") or "").strip()
             if not name or name.startswith("._") or name == CLOUD_INTERNAL_FOLDER:
                 continue
+            if name.lower().endswith(".pdf") and not any(
+                    isinstance(child.get(kind), dict) for kind in ("file", "folder", "package", "remoteItem")):
+                raise RuntimeError("The cloud provider returned an incomplete file list")
             child_relative_path = join_cloud_path(relative_parent, name)
             child_remote_path = join_cloud_path(current_remote_path, name)
             if isinstance(child.get("folder"), dict):
@@ -2206,28 +2384,16 @@ def cloud_local_document_path(root_path, relative_path):
 
 
 def download_onedrive_file(connection, remote_item, local_path):
-    os.makedirs(os.path.dirname(local_path), exist_ok=True)
-    response = microsoft_graph_request(
-        connection,
-        "GET",
-        onedrive_item_id_endpoint(remote_item["remote_item_id"], "/content"),
-        stream=True,
+    save_cloud_download(
+        lambda: microsoft_graph_request(
+            connection,
+            "GET",
+            onedrive_item_id_endpoint(remote_item["remote_item_id"], "/content"),
+            stream=True,
+        ),
+        local_path,
+        ".onedrive_download_",
     )
-    fd, temp_path = tempfile.mkstemp(
-        prefix=".onedrive_download_",
-        suffix=".tmp",
-        dir=os.path.dirname(local_path),
-    )
-    try:
-        with os.fdopen(fd, "wb") as f:
-            for chunk in response.iter_content(chunk_size=1024 * 1024):
-                if chunk:
-                    f.write(chunk)
-        os.replace(temp_path, local_path)
-    finally:
-        response.close()
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
 
 
 def upload_onedrive_file_to_path(connection, remote_file_path, local_file_path, content_type="application/octet-stream"):
@@ -2272,7 +2438,7 @@ def upload_onedrive_file_to_path(connection, remote_file_path, local_file_path, 
             if not chunk:
                 break
             end = start + len(chunk) - 1
-            response = requests.put(
+            response = send_cloud_request(lambda: requests.put(
                 upload_url,
                 data=chunk,
                 headers={
@@ -2280,7 +2446,7 @@ def upload_onedrive_file_to_path(connection, remote_file_path, local_file_path, 
                     "Content-Range": f"bytes {start}-{end}/{file_size}",
                 },
                 timeout=get_onedrive_provider_config(connection)["request_timeout_seconds"],
-            )
+            ))
             if response.status_code not in {200, 201, 202}:
                 raise RuntimeError(f"OneDrive upload session failed: {graph_error_message(response)}")
             start = end + 1
@@ -2315,7 +2481,8 @@ def cloud_remote_item_changed(remote_item, manifest_entry):
 
 def google_drive_request(connection, method, endpoint, **kwargs):
     response = None
-    refreshed_connection = refresh_google_drive_token_if_needed(connection)
+    repeatable = method == "GET"
+    refreshed_connection = refresh_google_drive_token_if_needed(current_cloud_connection(connection))
     provider_config = get_google_drive_provider_config(refreshed_connection)
     request_headers = dict(kwargs.pop("headers", {}) or {})
     request_timeout = kwargs.pop("timeout", provider_config["request_timeout_seconds"])
@@ -2324,12 +2491,15 @@ def google_drive_request(connection, method, endpoint, **kwargs):
         headers = dict(request_headers)
         headers["Authorization"] = f"Bearer {token.get('access_token')}"
         url = endpoint if str(endpoint).startswith("http") else f"{GOOGLE_DRIVE_BASE_URL}{endpoint}"
-        response = requests.request(
-            method,
-            url,
-            headers=headers,
-            timeout=request_timeout,
-            **kwargs,
+        response = send_cloud_request(
+            lambda: requests.request(
+                method,
+                url,
+                headers=headers,
+                timeout=request_timeout,
+                **kwargs,
+            ),
+            repeatable=repeatable,
         )
         if response.status_code != 401 or attempt == 1:
             break
@@ -2339,7 +2509,7 @@ def google_drive_request(connection, method, endpoint, **kwargs):
         provider_config = get_google_drive_provider_config(refreshed_connection)
 
     if response.status_code >= 400:
-        raise RuntimeError(f"Google Drive request failed: {graph_error_message(response)}")
+        raise CloudRequestError("Google Drive", response)
     return response
 
 
@@ -2359,7 +2529,7 @@ def google_drive_list_files(connection, query, fields):
     files = []
     params = {
         "q": query,
-        "fields": f"nextPageToken, files({fields})",
+        "fields": f"nextPageToken, incompleteSearch, files({fields})",
         "pageSize": 1000,
         "spaces": "drive",
         "supportsAllDrives": "true",
@@ -2367,7 +2537,9 @@ def google_drive_list_files(connection, query, fields):
     }
     while True:
         payload = google_drive_json(connection, "GET", "/files", params=params)
-        files.extend(payload.get("files") or [])
+        files.extend(cloud_listing_page(payload, "files"))
+        if payload.get("incompleteSearch"):
+            raise RuntimeError("The cloud provider returned an incomplete file list")
         next_page_token = payload.get("nextPageToken")
         if not next_page_token:
             break
@@ -2463,28 +2635,16 @@ def list_google_drive_pdf_files(connection, remote_root_path):
 
 
 def download_google_drive_file(connection, remote_item, local_path):
-    os.makedirs(os.path.dirname(local_path), exist_ok=True)
-    response = google_drive_request(
-        connection,
-        "GET",
-        f"/files/{quote(str(remote_item['remote_item_id']), safe='')}?alt=media",
-        stream=True,
+    save_cloud_download(
+        lambda: google_drive_request(
+            connection,
+            "GET",
+            f"/files/{quote(str(remote_item['remote_item_id']), safe='')}?alt=media",
+            stream=True,
+        ),
+        local_path,
+        ".google_drive_download_",
     )
-    fd, temp_path = tempfile.mkstemp(
-        prefix=".google_drive_download_",
-        suffix=".tmp",
-        dir=os.path.dirname(local_path),
-    )
-    try:
-        with os.fdopen(fd, "wb") as f:
-            for chunk in response.iter_content(chunk_size=1024 * 1024):
-                if chunk:
-                    f.write(chunk)
-        os.replace(temp_path, local_path)
-    finally:
-        response.close()
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
 
 
 def find_google_drive_child_file(connection, parent_id, file_name):
@@ -2604,9 +2764,19 @@ def dropbox_relative_path(path_display, remote_root_path):
     return normalize_virtual_path(path_display)
 
 
+DROPBOX_REPEATABLE_ENDPOINTS = {
+    "/files/download",
+    "/files/get_metadata",
+    "/files/list_folder",
+    "/files/list_folder/continue",
+}
+
+
 def dropbox_request(connection, method, endpoint, content=False, **kwargs):
     response = None
-    refreshed_connection = refresh_dropbox_token_if_needed(connection)
+    # Dropbox uses POST for everything.
+    repeatable = endpoint in DROPBOX_REPEATABLE_ENDPOINTS
+    refreshed_connection = refresh_dropbox_token_if_needed(current_cloud_connection(connection))
     provider_config = get_dropbox_provider_config(refreshed_connection)
     request_headers = dict(kwargs.pop("headers", {}) or {})
     request_timeout = kwargs.pop("timeout", provider_config["request_timeout_seconds"])
@@ -2616,12 +2786,15 @@ def dropbox_request(connection, method, endpoint, content=False, **kwargs):
         headers = dict(request_headers)
         headers["Authorization"] = f"Bearer {token.get('access_token')}"
         url = endpoint if str(endpoint).startswith("http") else f"{base_url}{endpoint}"
-        response = requests.request(
-            method,
-            url,
-            headers=headers,
-            timeout=request_timeout,
-            **kwargs,
+        response = send_cloud_request(
+            lambda: requests.request(
+                method,
+                url,
+                headers=headers,
+                timeout=request_timeout,
+                **kwargs,
+            ),
+            repeatable=repeatable,
         )
         if response.status_code != 401 or attempt == 1:
             break
@@ -2631,7 +2804,7 @@ def dropbox_request(connection, method, endpoint, content=False, **kwargs):
         provider_config = get_dropbox_provider_config(refreshed_connection)
 
     if response.status_code >= 400:
-        raise RuntimeError(f"Dropbox request failed: {graph_error_message(response)}")
+        raise CloudRequestError("Dropbox", response)
     return response
 
 
@@ -2695,15 +2868,17 @@ def list_dropbox_pdf_files(connection, remote_root_path):
             "include_non_downloadable_files": False,
         },
     )
-    entries = list(payload.get("entries") or [])
-    while payload.get("has_more"):
+    entries = list(cloud_listing_page(payload, "entries"))
+    while payload.get("has_more") is not False:
+        if not payload.get("has_more") or not payload.get("cursor"):
+            raise RuntimeError("The cloud provider returned an incomplete file list")
         payload = dropbox_json(
             connection,
             "POST",
             "/files/list_folder/continue",
-            json={"cursor": payload.get("cursor")},
+            json={"cursor": payload["cursor"]},
         )
-        entries.extend(payload.get("entries") or [])
+        entries.extend(cloud_listing_page(payload, "entries"))
 
     pdf_files = []
     for entry in entries:
@@ -2731,31 +2906,19 @@ def list_dropbox_pdf_files(connection, remote_root_path):
 
 
 def download_dropbox_file(connection, remote_item, local_path):
-    os.makedirs(os.path.dirname(local_path), exist_ok=True)
     remote_path = dropbox_api_path(remote_item.get("remote_path") or remote_item.get("relative_path"))
-    response = dropbox_request(
-        connection,
-        "POST",
-        "/files/download",
-        content=True,
-        headers={"Dropbox-API-Arg": json.dumps({"path": remote_path})},
-        stream=True,
+    save_cloud_download(
+        lambda: dropbox_request(
+            connection,
+            "POST",
+            "/files/download",
+            content=True,
+            headers={"Dropbox-API-Arg": json.dumps({"path": remote_path})},
+            stream=True,
+        ),
+        local_path,
+        ".dropbox_download_",
     )
-    fd, temp_path = tempfile.mkstemp(
-        prefix=".dropbox_download_",
-        suffix=".tmp",
-        dir=os.path.dirname(local_path),
-    )
-    try:
-        with os.fdopen(fd, "wb") as f:
-            for chunk in response.iter_content(chunk_size=1024 * 1024):
-                if chunk:
-                    f.write(chunk)
-        os.replace(temp_path, local_path)
-    finally:
-        response.close()
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
 
 
 def upload_dropbox_file_to_path(connection, remote_file_path, local_file_path, content_type="application/octet-stream"):
@@ -2873,24 +3036,36 @@ def managed_cloud_documents_root(index_name, connection_id, remote_path):
     )
 
 
+PROVIDER_SYNC_MANIFEST_SAVE_SECONDS = 60
+MAX_CONSECUTIVE_CLOUD_DOWNLOAD_FAILURES = 3
+
+
 def provider_sync_manifest_path(root_path):
     return os.path.join(root_path, CLOUD_INTERNAL_FOLDER, "provider_sync_manifest.json")
 
 
 def load_provider_sync_manifest(root_path):
+    """
+    `files` describes the files as they are in the index, by relative path. A file
+    that is downloaded but not yet indexed has only `index_pending` with its
+    description. Versions that do not know this field then download it again.
+    `failing` lists the files whose last download failed, the latest attempt last.
+    """
     path = provider_sync_manifest_path(root_path)
-    if not os.path.exists(path):
-        return {"version": 1, "files": {}}
-    try:
-        with open(path, "r") as f:
-            payload = json.load(f)
-    except Exception:
-        logger.warning("Unable to read provider sync manifest: %s", path, exc_info=True)
-        return {"version": 1, "files": {}}
-    files = payload.get("files") if isinstance(payload, dict) else {}
+    payload = {}
+    if os.path.exists(path):
+        try:
+            with open(path, "r") as f:
+                payload = json.load(f)
+        except Exception:
+            logger.warning("Unable to read provider sync manifest: %s", path, exc_info=True)
+    payload = payload if isinstance(payload, dict) else {}
+    files = payload.get("files")
+    failing = payload.get("failing")
     return {
         "version": 1,
         "files": files if isinstance(files, dict) else {},
+        "failing": failing if isinstance(failing, list) else [],
     }
 
 
@@ -2900,6 +3075,7 @@ def save_provider_sync_manifest(root_path, manifest):
     payload = {
         "version": 1,
         "files": manifest.get("files") if isinstance(manifest, dict) and isinstance(manifest.get("files"), dict) else {},
+        "failing": list(manifest.get("failing") or []) if isinstance(manifest, dict) else [],
         "updated_at": utc_now_iso(),
     }
     fd, temp_path = tempfile.mkstemp(
@@ -2931,70 +3107,27 @@ def prune_empty_cloud_dirs(start_path, root_path):
 
 
 def sync_onedrive_connection_folder(index_name, config):
-    cloud = config.get("cloud") or {}
-    connection = get_connected_onedrive_connection(cloud.get("connection_id"))
-    remote_root_path = normalize_virtual_path(cloud.get("remote_path") or "")
-    root_path = cloud.get("root_path") or managed_cloud_documents_root(index_name, connection["id"], remote_root_path)
-    os.makedirs(root_path, exist_ok=True)
-
-    remote_files = list_onedrive_pdf_files(connection, remote_root_path)
-    remote_by_relative_path = {
-        item["relative_path"]: item
-        for item in remote_files
-    }
-    manifest = load_provider_sync_manifest(root_path)
-    manifest_files = manifest.setdefault("files", {})
-
-    downloaded_files = []
-    removed_local_files = []
-    unchanged_files = []
-
-    for relative_path, manifest_entry in list(manifest_files.items()):
-        if relative_path in remote_by_relative_path:
-            continue
-        local_path = cloud_local_document_path(root_path, relative_path)
-        if os.path.exists(local_path):
-            os.remove(local_path)
-            prune_empty_cloud_dirs(os.path.dirname(local_path), root_path)
-        manifest_files.pop(relative_path, None)
-        removed_local_files.append(relative_path)
-
-    for remote_item in remote_files:
-        relative_path = remote_item["relative_path"]
-        local_path = cloud_local_document_path(root_path, relative_path)
-        manifest_entry = manifest_files.get(relative_path)
-        if (
-            os.path.exists(local_path)
-            and not cloud_remote_item_changed(remote_item, manifest_entry)
-        ):
-            unchanged_files.append(relative_path)
-            continue
-
-        download_onedrive_file(connection, remote_item, local_path)
-        manifest_files[relative_path] = {
-            "remote_item_id": remote_item.get("remote_item_id"),
-            "remote_path": remote_item.get("remote_path"),
-            "etag": remote_item.get("etag"),
-            "ctag": remote_item.get("ctag"),
-            "size": remote_item.get("size"),
-            "last_modified_at": remote_item.get("last_modified_at"),
-            "downloaded_at": utc_now_iso(),
-        }
-        downloaded_files.append(relative_path)
-
-    save_provider_sync_manifest(root_path, manifest)
-    return {
-        "provider": ONEDRIVE_CLOUD_PROVIDER,
-        "remote_path": remote_root_path,
-        "local_root_path": root_path,
-        "checked_remote_files": len(remote_files),
-        "downloaded_files": downloaded_files,
-        "removed_local_files": removed_local_files,
-        "unchanged_files": unchanged_files,
-    }
+    return sync_api_provider_connection_folder(
+        index_name,
+        config,
+        ONEDRIVE_CLOUD_PROVIDER,
+        list_onedrive_pdf_files,
+        download_onedrive_file,
+    )
 
 
 def sync_api_provider_connection_folder(index_name, config, provider, list_remote_files, download_remote_file):
+    """
+    Mirror the PDFs of a cloud folder into the local managed folder.
+
+    The manifest is saved while the sync runs, so a sync that stops halfway (an
+    error, a restart) continues instead of downloading everything again. A
+    downloaded file stays marked as `index_pending` until it is in the index, see
+    `finish_provider_index_update`.
+
+    If the connection breaks down during the downloads, `connection_error` in the
+    result says why. The files downloaded until then are still good to index.
+    """
     cloud = config.get("cloud") or {}
     connection = get_connected_provider_connection(provider, cloud.get("connection_id"))
     remote_root_path = normalize_virtual_path(cloud.get("remote_path") or "")
@@ -3007,46 +3140,80 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
         for item in remote_files
     }
     manifest = load_provider_sync_manifest(root_path)
-    manifest_files = manifest.setdefault("files", {})
+    manifest_files = manifest["files"]
+    failing = manifest["failing"] = [path for path in manifest["failing"] if path in remote_by_relative_path]
+    # Files that failed go last, the latest attempt at the very end. So files that
+    # always fail cannot keep the others waiting.
+    retry_order = {relative_path: position for position, relative_path in enumerate(failing)}
+    remote_files.sort(key=lambda item: retry_order.get(item["relative_path"], -1))
 
     downloaded_files = []
     removed_local_files = []
     unchanged_files = []
+    failed_downloads = []
+    consecutive_failures = 0
+    connection_error = None
+    last_saved = time.monotonic()
 
-    for relative_path, manifest_entry in list(manifest_files.items()):
-        if relative_path in remote_by_relative_path:
-            continue
-        local_path = cloud_local_document_path(root_path, relative_path)
-        if os.path.exists(local_path):
-            os.remove(local_path)
-            prune_empty_cloud_dirs(os.path.dirname(local_path), root_path)
-        manifest_files.pop(relative_path, None)
-        removed_local_files.append(relative_path)
+    try:
+        for relative_path, manifest_entry in list(manifest_files.items()):
+            if relative_path in remote_by_relative_path:
+                continue
+            local_path = cloud_local_document_path(root_path, relative_path)
+            if os.path.exists(local_path):
+                os.remove(local_path)
+                prune_empty_cloud_dirs(os.path.dirname(local_path), root_path)
+            manifest_files.pop(relative_path, None)
+            removed_local_files.append(relative_path)
 
-    for remote_item in remote_files:
-        relative_path = remote_item["relative_path"]
-        local_path = cloud_local_document_path(root_path, relative_path)
-        manifest_entry = manifest_files.get(relative_path)
-        if (
-            os.path.exists(local_path)
-            and not cloud_remote_item_changed(remote_item, manifest_entry)
-        ):
-            unchanged_files.append(relative_path)
-            continue
+        for remote_item in remote_files:
+            relative_path = remote_item["relative_path"]
+            local_path = cloud_local_document_path(root_path, relative_path)
+            manifest_entry = manifest_files.get(relative_path) or {}
+            pending_entry = manifest_entry.get("index_pending")
+            if (
+                os.path.exists(local_path)
+                and not cloud_remote_item_changed(remote_item, pending_entry or manifest_entry)
+            ):
+                (downloaded_files if pending_entry else unchanged_files).append(relative_path)
+                continue
+            if connection_error:
+                failed_downloads.append({"file": relative_path, "error": "Not downloaded, the connection failed before"})
+                continue
 
-        download_remote_file(connection, remote_item, local_path)
-        manifest_files[relative_path] = {
-            "remote_item_id": remote_item.get("remote_item_id"),
-            "remote_path": remote_item.get("remote_path"),
-            "etag": remote_item.get("etag"),
-            "ctag": remote_item.get("ctag"),
-            "size": remote_item.get("size"),
-            "last_modified_at": remote_item.get("last_modified_at"),
-            "downloaded_at": utc_now_iso(),
-        }
-        downloaded_files.append(relative_path)
+            try:
+                download_remote_file(connection, remote_item, local_path)
+            except (RuntimeError, requests.RequestException) as error:
+                logger.warning("Failed to download a cloud file: %s", error)
+                if relative_path in retry_order:
+                    failing.remove(relative_path)
+                failing.append(relative_path)
+                failed_downloads.append({"file": relative_path, "error": str(error)})
+                # One broken file must not stop the others, but a broken connection must.
+                if not getattr(error, "concerns_one_item", False):
+                    consecutive_failures += 1
+                    if consecutive_failures >= MAX_CONSECUTIVE_CLOUD_DOWNLOAD_FAILURES:
+                        connection_error = str(error)
+                continue
+            consecutive_failures = 0
+            if relative_path in retry_order:
+                failing.remove(relative_path)
+            manifest_files[relative_path] = {"index_pending": {
+                "remote_item_id": remote_item.get("remote_item_id"),
+                "remote_path": remote_item.get("remote_path"),
+                "etag": remote_item.get("etag"),
+                "ctag": remote_item.get("ctag"),
+                "size": remote_item.get("size"),
+                "last_modified_at": remote_item.get("last_modified_at"),
+                "downloaded_at": utc_now_iso(),
+            }}
+            downloaded_files.append(relative_path)
+            if time.monotonic() - last_saved >= PROVIDER_SYNC_MANIFEST_SAVE_SECONDS:
+                save_provider_sync_manifest(root_path, manifest)
+                last_saved = time.monotonic()
+    finally:
+        save_provider_sync_manifest(root_path, manifest)
 
-    save_provider_sync_manifest(root_path, manifest)
     return {
         "provider": provider,
         "remote_path": remote_root_path,
@@ -3055,7 +3222,22 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
         "downloaded_files": downloaded_files,
         "removed_local_files": removed_local_files,
         "unchanged_files": unchanged_files,
+        "failed_downloads": failed_downloads,
+        "connection_error": connection_error,
     }
+
+
+def finish_provider_index_update(provider_sync_result, failed_files):
+    """Downloaded files are in the index now, except the failed ones."""
+    root_path = (provider_sync_result or {}).get("local_root_path")
+    if not root_path or not provider_sync_result.get("downloaded_files"):
+        return
+    manifest = load_provider_sync_manifest(root_path)
+    for relative_path in set(provider_sync_result["downloaded_files"]) - set(failed_files):
+        entry = manifest["files"].get(relative_path)
+        if isinstance(entry, dict) and entry.get("index_pending"):
+            manifest["files"][relative_path] = entry["index_pending"]
+    save_provider_sync_manifest(root_path, manifest)
 
 
 def sync_google_drive_connection_folder(index_name, config):
@@ -6896,8 +7078,15 @@ def cloud_pdf_files_from_provider_sync(provider_sync_result):
         checked_remote_files = int(provider_sync_result.get("checked_remote_files"))
     except (TypeError, ValueError):
         return None
-    if checked_remote_files != len(relative_paths):
+    failed_paths = [item["file"] for item in provider_sync_result.get("failed_downloads") or []]
+    if checked_remote_files != len(relative_paths) + len(failed_paths):
         return None
+    # A failed download leaves the previous version in place, if there was one.
+    relative_paths.extend(
+        relative_path
+        for relative_path in failed_paths
+        if os.path.exists(cloud_local_document_path(root_path, relative_path))
+    )
 
     pdf_files = [
         {
@@ -6970,6 +7159,24 @@ def provider_sync_has_no_document_changes(provider_sync_result, provider_unchang
     return checked_remote_files == len(provider_unchanged_relative_paths)
 
 
+class CloudSyncInterrupted(RuntimeError):
+    """The connection failed, but `result` is in the index."""
+
+    def __init__(self, message, result):
+        super().__init__(message)
+        self.result = result
+
+
+def save_cloud_sync_checkpoint(index_name, task_id, reason):
+    """Until this is cleared, a restart continues the sync."""
+    save_paused_indexing_task(task_id, {
+        "job_type": "cloud_sync",
+        "phase": "running",
+        "index_name": index_name,
+        "reason": reason,
+    })
+
+
 def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordinator=True):
     config = load_index_config(index_name)
     if not index_has_cloud_source(index_name, config):
@@ -6977,6 +7184,16 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
 
     validate_index_config_for_save(config)
     provider_sync_result = sync_cloud_provider_to_local(index_name, config)
+    if (task_status.get(task_id) or {}).get("status") == CLOUD_DOWNLOAD_TASK_STATUS:
+        update_task_status(
+            task_id,
+            "processing",
+            message="Updating the index with the cloud documents...",
+            result=task_result_with_updates(task_id),
+            index_name=index_name,
+        )
+    failed_downloads = (provider_sync_result or {}).get("failed_downloads") or []
+    failed_download_paths = {item["file"] for item in failed_downloads}
     provider_unchanged_relative_paths = [
         normalize_virtual_path(relative_path)
         for relative_path in ((provider_sync_result or {}).get("unchanged_files") or [])
@@ -7025,8 +7242,8 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
     unchanged_files = []
     duplicate_files = []
     deduplicated_files = []
-    failed_files = []
-    failed_details = []
+    failed_files = [item["file"] for item in failed_downloads]
+    failed_details = list(failed_downloads)
     durations = []
     metadata_changed = False
     writer = None
@@ -7065,6 +7282,7 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
             },
             result_updates=result_updates,
         )
+        save_cloud_sync_checkpoint(index_name, task_id, reason)  # The coordinator cleared it.
         cloud_index_coordinator_started = True
         update_task_status(
             task_id,
@@ -7089,7 +7307,7 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
         missing_cloud_documents = [
             metadata
             for relative_path, metadata in cloud_metadata_by_relative_path.items()
-            if relative_path not in cloud_by_relative_path
+            if relative_path not in cloud_by_relative_path and relative_path not in failed_download_paths
         ]
         for metadata in missing_cloud_documents:
             delete_index_document(ix, ensure_writer(), metadata.get("id"))
@@ -7200,7 +7418,7 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                 for item in cloud_files[position + 1:]
             ]
             if cloud_index_coordinator_started or not manage_coordinator:
-                pause_indexing_batch(
+                paused, _ = pause_indexing_batch(
                     index_name,
                     task_id,
                     CLOUD_INDEX_JOB_TYPE,
@@ -7214,12 +7432,15 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                         "remaining_files": remaining_files,
                     },
                 )
+                if paused and manage_coordinator:
+                    save_cloud_sync_checkpoint(index_name, task_id, reason)
 
         if writer:
             writer.commit()
             writer = None
         if metadata_changed or added_files or updated_files or removed_files or deduplicated_files:
             save_document_metadata(index_name, metadata_payload)
+        finish_provider_index_update(provider_sync_result, failed_files)
     except Exception:
         if writer:
             try:
@@ -7228,7 +7449,7 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                 logger.warning("Failed to cancel cloud sync writer", exc_info=True)
         raise
 
-    return {
+    result = {
         "added_files": added_files,
         "updated_files": updated_files,
         "removed_files": removed_files,
@@ -7242,11 +7463,19 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
         "provider_sync": provider_sync_result,
         "coordinator_job_type": CLOUD_INDEX_JOB_TYPE if cloud_index_coordinator_started else None,
     }
+    connection_error = (provider_sync_result or {}).get("connection_error")
+    if connection_error:
+        raise CloudSyncInterrupted(connection_error, result)
+    return result
 
 
 cloud_sync_scheduler_lock = threading.Lock()
 cloud_sync_scheduler_thread = None
 cloud_sync_index_state = {}
+# Task state while a cloud sync lists and downloads files. It is saved as a paused
+# task and continues after a restart, so it does not hold up a deploy like "queued"
+# and "processing" do.
+CLOUD_DOWNLOAD_TASK_STATUS = "syncing"
 
 
 def cloud_sync_task_active(index_name):
@@ -7255,7 +7484,7 @@ def cloud_sync_task_active(index_name):
     if not task_id:
         return False
     status = (task_status.get(task_id) or {}).get("status")
-    return status in {"queued", "processing", "blocked", "paused"}
+    return status in {"queued", "processing", CLOUD_DOWNLOAD_TASK_STATUS, "blocked", "paused"}
 
 
 def queue_cloud_sync_task(index_name, reason="scheduled"):
@@ -7276,7 +7505,8 @@ def queue_cloud_sync_task(index_name, reason="scheduled"):
 
 def run_cloud_sync_task(index_name, task_id, reason="scheduled"):
     try:
-        update_task_status(task_id, "processing", message="Syncing cloud folder...", result={
+        save_cloud_sync_checkpoint(index_name, task_id, reason)
+        update_task_status(task_id, CLOUD_DOWNLOAD_TASK_STATUS, message="Syncing cloud folder...", result={
             "reason": reason
         }, index_name=index_name)
         result = sync_cloud_documents(index_name, task_id, reason=reason)
@@ -7302,11 +7532,17 @@ def run_cloud_sync_task(index_name, task_id, reason="scheduled"):
             })
     except Exception as e:
         logger.error("Cloud sync failed for %s: %s", index_name, e, exc_info=True)
+        clear_paused_indexing_task(task_id)
         update_index_cloud_sync_state(index_name, "failed", str(e), task_id=task_id)
         existing_result = task_status.get(task_id, {}).get("result") or {}
+        partial_result = e.result if isinstance(e, CloudSyncInterrupted) else {}
         update_task_status(task_id, "failed", message=f"Cloud sync failed: {e}", result={
+            **partial_result,
             "reason": reason,
-            "failed_details": [{"file": cloud_display_root_name(index_name), "error": str(e)}],
+            "failed_details": [
+                {"file": cloud_display_root_name(index_name), "error": str(e)},
+                *partial_result.get("failed_details", []),
+            ],
         }, index_name=index_name)
         coordinator_job_type = existing_result.get("coordinator_job_type")
         if coordinator_job_type or coordinator_call("task_has_lease", task_id, default=False):
@@ -10109,6 +10345,9 @@ def resume_paused_indexing_task(task_id, state):
     job_type = state.get("job_type")
     if not index_name or not job_type:
         return False
+    if job_type == "cloud_sync" and index_name not in discover_indices():
+        clear_paused_indexing_task(task_id)
+        return False
 
     update_task_status(
         task_id,
@@ -10169,6 +10408,8 @@ def resume_paused_indexing_task(task_id, state):
         return True
 
     if job_type in {"cloud_sync", CLOUD_INDEX_JOB_TYPE}:
+        # The scheduler must not queue a second sync next to this one.
+        cloud_sync_index_state[index_name] = {"task_id": task_id}
         task_queue.enqueue(index_name, run_cloud_sync_task, index_name, task_id, state.get("reason", "resumed"))
         return True
 
