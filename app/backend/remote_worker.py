@@ -38,7 +38,9 @@ import requests
 from whoosh import index
 
 from indexing import INDEX_FORMAT_VERSION, build_index_document, create_index_schema
-from remote_workers import WORKER_HEARTBEAT_SECONDS, WORKER_PROTOCOL_VERSION, write_index_archive
+from remote_workers import (
+    WORKER_HEARTBEAT_SECONDS, WORKER_LEASE_HEADER, WORKER_PROTOCOL_VERSION, write_index_archive,
+)
 
 logger = logging.getLogger("remote_worker")
 
@@ -94,6 +96,11 @@ class WorkerClient:
         if response.status_code >= 400:
             raise RuntimeError(f"{method} {path} failed with HTTP {response.status_code}: {error_text(response)}")
         return response
+
+    def job_request(self, job, method, action, headers=None, **kwargs):
+        """A request about a claimed job. The server refuses it once the claim is void."""
+        return self.request(method, f"/worker/jobs/{job['id']}/{action}",
+                            headers={WORKER_LEASE_HEADER: job["lease"], **(headers or {})}, **kwargs)
 
     def retry(self, action):
         """Run `action` again while the server is unavailable, then give up."""
@@ -189,7 +196,7 @@ def download_file(client, job, entry, path):
     """Download one PDF into the cache. The file appears there only when complete."""
     temp_path = f"{path}.part"
     try:
-        response = client.request("GET", f"/worker/jobs/{job['id']}/files/{entry['n']}", stream=True)
+        response = client.job_request(job, "GET", f"files/{entry['n']}", stream=True)
         try:
             with open(temp_path, "wb") as output:
                 for chunk in response.iter_content(1024 * 1024):
@@ -313,8 +320,7 @@ def run_job(client, job, cache_dir, processes, heartbeat=None, stop_event=None):
         if force or done == total or now - last_report[0] >= PROGRESS_INTERVAL_SECONDS:
             last_report[0] = now
             try:
-                client.request("POST", f"/worker/jobs/{job['id']}/progress",
-                               json={"phase": phase, "done": done, "total": total})
+                client.job_request(job, "POST", "progress", json={"phase": phase, "done": done, "total": total})
             except ServerUnavailable as error:  # The build does not need the server.
                 logger.warning("Could not report progress: %s", error)
 
@@ -340,8 +346,8 @@ def run_job(client, job, cache_dir, processes, heartbeat=None, stop_event=None):
 
         def upload():
             with open(archive_path, "rb") as archive:
-                client.request("PUT", f"/worker/jobs/{job['id']}/result", data=archive,
-                               headers={"Content-Type": "application/gzip"}, timeout=3600)
+                client.job_request(job, "PUT", "result", data=archive,
+                                   headers={"Content-Type": "application/gzip"}, timeout=3600)
 
         client.retry(upload)
         logger.info("Job %s: uploaded %d documents (%d failed) after %.0f s.",
@@ -384,7 +390,7 @@ def serve(client, cache_dir, processes, stop_event):
                     continue
                 logger.error("Job %s failed: %s", job["id"], error, exc_info=True)
                 try:
-                    client.request("POST", f"/worker/jobs/{job['id']}/fail", json={"error": str(error)[:900]})
+                    client.job_request(job, "POST", "fail", json={"error": str(error)[:900]})
                 except Exception:
                     logger.warning("Could not report the failure; the server times the job out.")
 

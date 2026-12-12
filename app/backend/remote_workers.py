@@ -30,6 +30,8 @@ from whoosh.util.filelock import try_for
 
 # Bump on incompatible changes of the HTTP protocol between server and worker.
 WORKER_PROTOCOL_VERSION = 1
+# Request header with the `lease` of the claimed job.
+WORKER_LEASE_HEADER = "X-Worker-Lease"
 # A worker counts as online if its last heartbeat is younger than this.
 WORKER_ONLINE_SECONDS = 90
 # How often a worker sends a heartbeat while idle or busy.
@@ -56,6 +58,7 @@ ARCHIVE_SUMMARY_NAME = "summary.json"
 ARCHIVE_INDEX_DIR = "index"
 ARCHIVE_FILE_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 ARCHIVE_MAX_FILES = 20_000
+ARCHIVE_MAX_SUMMARY_BYTES = 64 * 1024 * 1024
 
 
 def hash_token(token):
@@ -173,7 +176,10 @@ class RemoteWorkerStore:
             return self._public_worker(state["workers"][worker_id], state, self.clock()), token
 
     def delete_worker(self, worker_id):
-        """Revoke a worker. Its active job fails; the old index stays untouched."""
+        """
+        Revoke a worker. Its active job and the jobs waiting for this worker fail;
+        another worker must not see PDFs that were meant for this one only.
+        """
         with self._lock:
             state = self._load()
             if worker_id not in state["workers"]:
@@ -182,11 +188,11 @@ class RemoteWorkerStore:
             self._live.pop(worker_id, None)
             failed = []
             for job in state["jobs"].values():
-                if job.get("claimed_by") == worker_id and job["state"] in WORKER_JOB_STATES:
+                holds = job.get("claimed_by") == worker_id and job["state"] in WORKER_JOB_STATES
+                waits = job.get("worker_id") == worker_id and job["state"] == "queued"
+                if holds or waits:
                     self._finish(job, "failed", "The worker was removed.")
                     failed.append(dict(job))
-                elif job["state"] == "queued" and job.get("worker_id") == worker_id:
-                    job["worker_id"] = None  # Any other worker may take it.
             self._save(state)
             return True, failed
 
@@ -272,6 +278,9 @@ class RemoteWorkerStore:
                 "created_at": self.clock(),
                 "claimed_by": None,
                 "claimed_at": None,
+                # New for every claim, so a worker that lost the job cannot act on it
+                # after somebody (maybe the same worker) has claimed it again.
+                "lease": None,
                 "attempts": 0,
                 "progress": {"done": 0, "total": len(files)},
                 "error": None,
@@ -309,7 +318,7 @@ class RemoteWorkerStore:
         if job.get("attempts", 0) >= MAX_JOB_ATTEMPTS:
             self._finish(job, "failed", f"{reason} Gave up after {MAX_JOB_ATTEMPTS} attempts.")
         else:
-            job.update(state="queued", claimed_by=None, claimed_at=None, error=reason,
+            job.update(state="queued", claimed_by=None, claimed_at=None, lease=None, error=reason,
                        progress={"done": 0, "total": job.get("file_count") or 0})
 
     def claim_job(self, worker_id):
@@ -338,30 +347,33 @@ class RemoteWorkerStore:
             job = queued[0] if queued else None
             if job is not None:
                 job.update(state="claimed", claimed_by=worker_id, claimed_at=self.clock(), error=None,
-                           attempts=job.get("attempts", 0) + 1)
+                           lease=uuid.uuid4().hex, attempts=job.get("attempts", 0) + 1)
             if changed or job is not None:
                 self._prune(state)
                 self._save(state)
             return (dict(job) if job else None), failed
 
-    def job_for_worker(self, job_id, worker_id, states=WORKER_JOB_STATES):
-        """The job if this worker holds it in one of `states`, else None."""
+    def job_for_worker(self, job_id, worker_id, lease):
+        """The job if this worker holds it through this claim, else None."""
         job = self.get_job(job_id)
-        if job and job.get("claimed_by") == worker_id and job["state"] in states:
+        if job and lease and job.get("claimed_by") == worker_id and job.get("lease") == lease \
+                and job["state"] in WORKER_JOB_STATES:
             return job
         return None
 
-    def update_job(self, job_id, expected_states=None, **fields):
+    def update_job(self, job_id, expected_states=None, expected_lease=None, **fields):
         with self._lock:
             state = self._load()
             job = state["jobs"].get(job_id)
             if job is None or (expected_states and job["state"] not in expected_states):
                 return None
+            if expected_lease is not None and job.get("lease") != expected_lease:
+                return None
             job.update(fields)
             self._save(state)
             return dict(job)
 
-    def finish_job(self, job_id, job_state, error=None, expected_states=None):
+    def finish_job(self, job_id, job_state, error=None, expected_states=None, expected_lease=None):
         if job_state not in FINISHED_JOB_STATES:
             raise ValueError("Invalid final job state")
         with self._lock:
@@ -370,6 +382,8 @@ class RemoteWorkerStore:
             if job is None or job["state"] in FINISHED_JOB_STATES:
                 return None
             if expected_states and job["state"] not in expected_states:
+                return None
+            if expected_lease is not None and job.get("lease") != expected_lease:
                 return None
             self._finish(job, job_state, error)
             self._prune(state)
@@ -454,6 +468,8 @@ def extract_index_archive(archive_path, destination, max_bytes):
                 raise ValueError(f"Unsupported entry in result archive: {member.name}")
             parts = name.split("/")
             if parts == [ARCHIVE_SUMMARY_NAME]:
+                if member.size > ARCHIVE_MAX_SUMMARY_BYTES:
+                    raise ValueError("The result summary is too large")
                 target = os.path.join(destination, ARCHIVE_SUMMARY_NAME)
             elif len(parts) == 2 and parts[0] == ARCHIVE_INDEX_DIR and ARCHIVE_FILE_NAME.fullmatch(parts[1]) \
                     and parts[1] not in (".", ".."):

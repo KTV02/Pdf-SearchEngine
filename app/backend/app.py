@@ -16,6 +16,7 @@ from remote_workers import (
     STAGING_DIRNAME as REMOTE_WORKER_STAGING_DIRNAME,
     WORKER_JOB_STATES,
     WORKER_HEARTBEAT_SECONDS,
+    WORKER_LEASE_HEADER,
     WORKER_ONLINE_SECONDS,
     WORKER_PROTOCOL_VERSION,
     RemoteWorkerStore,
@@ -63,6 +64,7 @@ import img2pdf
 from PIL import Image
 import socket
 import fcntl
+import stat
 import struct
 import base64
 from urllib.parse import quote, unquote, urlencode
@@ -10205,17 +10207,23 @@ REMOTE_TASK_RUNNING = "remote"
 
 
 def list_index_pdf_files(index_name):
-    """The local PDFs a rebuild indexes, as manifest entries."""
+    """
+    The local PDFs a rebuild indexes, as manifest entries. Storage errors are
+    raised: a file that cannot be read now is not a deleted file.
+    """
     pdf_folder = os.path.join(PDF_FOLDER, index_name)
     entries = []
     if not os.path.isdir(pdf_folder):
         return entries
     for name in sorted(os.listdir(pdf_folder)):
-        path = os.path.join(pdf_folder, name)
-        if not name.lower().endswith(".pdf") or not os.path.isfile(path):
+        if not name.lower().endswith(".pdf"):
             continue
-        stat = os.stat(path)
-        entries.append({"n": len(entries), "name": name, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns})
+        try:
+            info = os.stat(os.path.join(pdf_folder, name))
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            entries.append({"n": len(entries), "name": name, "size": info.st_size, "mtime_ns": info.st_mtime_ns})
     return entries
 
 
@@ -10225,6 +10233,15 @@ def public_remote_job(job):
         for key in ("id", "index_name", "task_id", "worker_id", "state", "created_at", "claimed_by",
                     "claimed_at", "finished_at", "progress", "error", "file_count")
     }
+
+
+def remote_rebuild_obstacle(index_name):
+    """Why a worker must not rebuild this index (any more), or None."""
+    if not os.path.isdir(os.path.join(INDEX_FOLDER, index_name)):
+        return "The index no longer exists."
+    if not index_accepts_uploads(index_name, load_index_config(index_name)):
+        return "Only indexes with uploaded PDFs can be rebuilt on a remote worker."
+    return None
 
 
 def fail_remote_job_task(job, message):
@@ -10311,13 +10328,15 @@ def admin_create_remote_rebuild():
         index_name = validate_index_name(data.get("index_name"))
         ensure_index_access(index_name, action="write")
         worker_id = data.get("worker_id") or None
-        if not os.path.isdir(os.path.join(INDEX_FOLDER, index_name)):
-            raise KeyError(f"Index does not exist: {index_name}")
-        if not index_accepts_uploads(index_name, load_index_config(index_name)):
-            raise ValueError("Only indexes with uploaded PDFs can be rebuilt on a remote worker.")
+        obstacle = remote_rebuild_obstacle(index_name)
+        if obstacle:
+            raise ValueError(obstacle)
         if remote_worker_store.active_job_for_index(index_name):
             raise ValueError("A remote rebuild of this index is already queued or running.")
         files = list_index_pdf_files(index_name)
+        if not files and any(document.get("source") == "standalone"
+                             for document in load_document_metadata(index_name)["documents"].values()):
+            raise ValueError("The PDFs of this index were not found. Is the PDF storage available?")
         task_id = str(uuid.uuid4())
         job = remote_worker_store.create_job(index_name, task_id, files, worker_id=worker_id)
         waiting = "Waiting for a remote worker"
@@ -10364,11 +10383,24 @@ def remote_worker_incompatibility(info):
     return None
 
 
+def remote_job_lost():
+    """Cancelled, expired, or not this worker's job: the worker stops."""
+    return jsonify({"error": "This job is no longer assigned to this worker."}), 409
+
+
+def fail_obsolete_remote_job(job):
+    """Fail a job whose index was changed so that a worker must not rebuild it."""
+    obstacle = remote_rebuild_obstacle(job["index_name"])
+    if obstacle and remote_worker_store.finish_job(job["id"], "failed", obstacle, expected_states=WORKER_JOB_STATES,
+                                                   expected_lease=job["lease"]):
+        fail_remote_job_task(job, f"Remote rebuild failed: {obstacle} The index is unchanged.")
+    return bool(obstacle)
+
+
 def held_remote_job(job_id, worker):
-    job = remote_worker_store.job_for_worker(job_id, worker["id"])
-    if job is None:
-        # Cancelled, expired, or not this worker's job: the worker stops.
-        return None, (jsonify({"error": "This job is no longer assigned to this worker."}), 409)
+    job = remote_worker_store.job_for_worker(job_id, worker["id"], request.headers.get(WORKER_LEASE_HEADER))
+    if job is None or fail_obsolete_remote_job(job):
+        return None, remote_job_lost()
     return job, None
 
 
@@ -10399,11 +10431,15 @@ def remote_worker_claim_job():
         if reason:
             return jsonify({"error": reason}), 409
         expire_remote_worker_jobs()
-        job, failed_jobs = remote_worker_store.claim_job(worker["id"])
-        for failed_job in failed_jobs:
-            fail_remote_job_task(failed_job, f"Remote rebuild failed: {failed_job['error']} The index is unchanged.")
-        if job is None:
-            return "", 204
+        while True:
+            job, failed_jobs = remote_worker_store.claim_job(worker["id"])
+            for failed_job in failed_jobs:
+                fail_remote_job_task(failed_job,
+                                     f"Remote rebuild failed: {failed_job['error']} The index is unchanged.")
+            if job is None:
+                return "", 204
+            if not fail_obsolete_remote_job(job):
+                break
         files = remote_worker_store.load_manifest(job["id"])
         update_task_status(job["task_id"], REMOTE_TASK_RUNNING,
                            message=f"Remote worker '{worker['name']}' is rebuilding the index...",
@@ -10413,6 +10449,7 @@ def remote_worker_claim_job():
         logger.info("Remote worker '%s' claimed job %s.", worker["name"], job["id"])
         return jsonify({"job": {
             "id": job["id"],
+            "lease": job["lease"],
             "index_name": job["index_name"],
             "index_format": INDEX_FORMAT_VERSION,
             # Paths are stored in the index as the server sees them.
@@ -10434,10 +10471,23 @@ def remote_worker_download_file(job_id, file_number):
         if not 0 <= file_number < len(files):
             raise KeyError("Unknown file")
         pdf_folder = os.path.join(PDF_FOLDER, job["index_name"])
-        path = os.path.join(pdf_folder, files[file_number]["name"])
+        entry = files[file_number]
+        path = os.path.join(pdf_folder, entry["name"])
         if not path_within(pdf_folder, path) or not os.path.isfile(path):
             raise KeyError("The file no longer exists")
-        return send_file(path, mimetype="application/pdf", conditional=False)
+        pdf = open(path, "rb")
+        try:
+            # The job covers the files as they were when it was started. Check the
+            # opened file: the name may stand for another file a moment later.
+            info = os.fstat(pdf.fileno())
+            if (info.st_size, info.st_mtime_ns) != (entry["size"], entry["mtime_ns"]):
+                raise KeyError("The file changed since the job was started")
+            response = send_file(pdf, mimetype="application/pdf", conditional=False)
+        except BaseException:
+            pdf.close()
+            raise
+        response.content_length = info.st_size
+        return response
     except Exception as error:
         return remote_worker_error(error)
 
@@ -10453,9 +10503,11 @@ def remote_worker_progress(job_id):
         done = max(0, int(data.get("done") or 0))
         total = max(0, int(data.get("total") or job.get("file_count") or 0))
         phase = str(data.get("phase") or "indexing")[:40]
-        remote_worker_store.update_job(job_id, expected_states=WORKER_JOB_STATES, state="building",
-                                       progress={"done": done, "total": total, "phase": phase,
-                                                 "updated_at": time.time()})
+        if remote_worker_store.update_job(job_id, expected_states=WORKER_JOB_STATES, expected_lease=job["lease"],
+                                          state="building",
+                                          progress={"done": done, "total": total, "phase": phase,
+                                                    "updated_at": time.time()}) is None:
+            return remote_job_lost()
         update_task_status(job["task_id"], REMOTE_TASK_RUNNING,
                            message=f"Remote worker '{worker['name']}': {phase} {done}/{total} documents",
                            index_name=job["index_name"],
@@ -10472,11 +10524,11 @@ def remote_worker_fail(job_id):
         worker = current_remote_worker()
         data = request.get_json(silent=True) or {}
         error_text = str(data.get("error") or "Unknown error")[:1000]
-        job = remote_worker_store.job_for_worker(job_id, worker["id"])
-        if job is None:
-            return jsonify({"ok": True})
-        remote_worker_store.finish_job(job_id, "failed", error_text, expected_states=WORKER_JOB_STATES)
-        fail_remote_job_task(job, f"Remote rebuild failed on '{worker['name']}': {error_text}. The index is unchanged.")
+        job = remote_worker_store.job_for_worker(job_id, worker["id"], request.headers.get(WORKER_LEASE_HEADER))
+        if job and remote_worker_store.finish_job(job_id, "failed", error_text, expected_states=WORKER_JOB_STATES,
+                                                  expected_lease=job["lease"]):
+            fail_remote_job_task(
+                job, f"Remote rebuild failed on '{worker['name']}': {error_text}. The index is unchanged.")
         return jsonify({"ok": True})
     except Exception as error:
         return remote_worker_error(error)
@@ -10490,9 +10542,13 @@ def remote_worker_upload_result(job_id):
         if conflict:
             return conflict
         length = request.content_length
-        if length is not None and length > REMOTE_WORKER_MAX_UPLOAD_BYTES:
+        if length is None:
+            return jsonify({"error": "The request has no Content-Length"}), 411
+        if length > REMOTE_WORKER_MAX_UPLOAD_BYTES:
             return jsonify({"error": "The result is too large"}), 413
         os.makedirs(REMOTE_WORKER_STAGING_FOLDER, exist_ok=True)
+        if length + REMOTE_WORKER_MIN_FREE_BYTES > shutil.disk_usage(REMOTE_WORKER_STAGING_FOLDER).free:
+            return jsonify({"error": "The server has too little free disk space for the result"}), 413
         handle, upload_path = tempfile.mkstemp(dir=REMOTE_WORKER_STAGING_FOLDER, prefix="upload-")
         try:
             received = 0
@@ -10502,15 +10558,15 @@ def remote_worker_upload_result(job_id):
                     if not chunk:
                         break
                     received += len(chunk)
-                    if received > REMOTE_WORKER_MAX_UPLOAD_BYTES:
+                    if received > length:
                         return jsonify({"error": "The result is too large"}), 413
                     output.write(chunk)
-            if length is not None and received != length:
+            if received != length:
                 # 503: the worker sends the result again.
                 return jsonify({"error": "The upload was incomplete"}), 503
-            if remote_worker_store.update_job(job_id, expected_states=WORKER_JOB_STATES, state="uploaded",
-                                              worker_name=worker["name"]) is None:
-                return jsonify({"error": "This job is no longer assigned to this worker."}), 409
+            if remote_worker_store.update_job(job_id, expected_states=WORKER_JOB_STATES, expected_lease=job["lease"],
+                                              state="uploaded", worker_name=worker["name"]) is None:
+                return remote_job_lost()
             try:
                 staging = os.path.join(REMOTE_WORKER_STAGING_FOLDER, job_id)
                 shutil.rmtree(staging, ignore_errors=True)
@@ -10548,7 +10604,8 @@ def validate_remote_index(index_dir, summary, job, manifest):
     pdf_folder = os.path.join(PDF_FOLDER, job["index_name"])
     expected = {}
     for document in summary["documents"]:
-        name = files.get(document.get("file")) if isinstance(document, dict) else None
+        # Each file once, so the result cannot have more documents than the job.
+        name = files.pop(document.get("file"), None) if isinstance(document, dict) else None
         doc_id = document.get("id") if name else None
         if not name or not isinstance(doc_id, str) or doc_id in expected:
             raise ValueError("The result summary lists unexpected documents")
@@ -10576,61 +10633,117 @@ def validate_remote_index(index_dir, summary, job, manifest):
 
 def apply_remote_changes(ix, job, manifest, summary):
     """
-    Bring the worker's index up to date with the PDFs on the server: files
-    changed, added or removed since the job started, and files the worker did
-    not get. Returns (added, removed, failed).
+    Complete the worker's index before it goes live:
+
+    - files changed, added or removed on the server since the job started
+    - files that the worker did not get or could not read
+    - cloud documents, which the worker never sees, from the live index
+
+    A file that the server cannot read either keeps its document from the live
+    index, so a rebuild never loses a document whose file still exists. Returns
+    (number of added files, number of removed files, failed files).
     """
     index_name = job["index_name"]
+    pdf_folder = os.path.join(PDF_FOLDER, index_name)
+    config = load_index_config(index_name)
+    cloud_root = config["cloud"]["root_path"] if index_has_cloud_source(index_name, config) else None
     current = {entry["name"]: entry for entry in list_index_pdf_files(index_name)}
+    if manifest and not current:
+        raise ValueError("The PDFs of this index were not found. Is the PDF storage available?")
     snapshot = {entry["name"]: entry for entry in manifest}
-    failed_items = [item for item in summary.get("failed") or [] if isinstance(item, dict)]
     ids_by_file = {document["file"]: document["id"] for document in summary["documents"]}
-    handled = set(ids_by_file) | {item.get("n") for item in failed_items}
     removed = [entry for entry in manifest
                if entry["name"] not in current
                or manifest_entry_key(current[entry["name"]]) != manifest_entry_key(entry)]
-    added = [entry for name, entry in current.items()
-             if name not in snapshot
-             or manifest_entry_key(snapshot[name]) != manifest_entry_key(entry)
-             or snapshot[name]["n"] not in handled]
-    added_names = {entry["name"] for entry in added}
-    failed = [{"file": str(item.get("name")), "error": str(item.get("error"))} for item in failed_items
-              if item.get("name") in current and item.get("name") not in added_names]
-    if not removed and not added:
-        return added, removed, failed
 
-    update_task_status(job["task_id"], "processing",
-                       message=f"Applying {len(added)} new and {len(removed)} removed documents...",
-                       index_name=index_name)
-    # A removed file may have hidden another file with the same text.
-    if any(entry["n"] in ids_by_file for entry in removed):
-        duplicates = [item["file"] for item in failed if "already indexed" in item["error"]]
-        added += [current[name] for name in duplicates]
-        failed = [item for item in failed if item["file"] not in duplicates]
-    taken_ids = set(ids_by_file.values())
-    writer = ix.writer()
+    live = None
+    live_documents = {}  # path -> document number in the live index
     try:
-        for entry in removed:
-            doc_id = ids_by_file.get(entry["n"])
-            if doc_id is not None:
-                writer.delete_by_term("id", doc_id)
-                taken_ids.discard(doc_id)
-        pdf_folder = os.path.join(PDF_FOLDER, index_name)
-        for entry in added:
-            path = os.path.join(pdf_folder, entry["name"])
-            try:
-                document = build_index_document(path, entry["name"])
-                if document["id"] in taken_ids:
-                    raise DuplicateDocumentError("Duplicate file detected — error: already indexed")
-                writer.update_document(**index_document_for_schema(ix, document))
-                taken_ids.add(document["id"])
-            except Exception as error:
-                failed.append({"file": entry["name"], "error": str(error)})
-        writer.commit()
-    except BaseException:
-        writer.cancel()
-        raise
-    return added, removed, failed
+        index_path = os.path.join(INDEX_FOLDER, index_name)
+        if index.exists_in(index_path):
+            live = index.open_dir(index_path).searcher()
+            live_documents = {live.stored_fields(docnum).get("path"): docnum
+                              for docnum in live.reader().all_doc_ids()}
+    except Exception as error:
+        if live is not None:
+            live.close()
+        if cloud_root:
+            raise RuntimeError("The current index cannot be read, so its cloud documents cannot be kept. "
+                               "Rebuild it on the server") from error
+        logger.warning("The current index of '%s' cannot be read: %s", index_name, error)
+        live, live_documents = None, {}
+
+    try:
+        # The worker skips a file with the same text as an earlier one. Check that
+        # here if the file has its own document now, or if the earlier one is gone.
+        check_all = any(entry["n"] in ids_by_file for entry in removed)
+        duplicates = {}
+        names = {entry["n"]: entry["name"] for entry in manifest}
+        for item in summary.get("failed") or []:
+            name = names.get(item.get("n")) if isinstance(item, dict) else None
+            if (name and "already indexed" in str(item.get("error")) and not check_all
+                    and os.path.join(pdf_folder, name) not in live_documents):
+                duplicates[item["n"]] = {"file": name, "error": str(item["error"])}
+        added = [entry for name, entry in current.items()
+                 if name not in snapshot
+                 or manifest_entry_key(snapshot[name]) != manifest_entry_key(entry)
+                 or (snapshot[name]["n"] not in ids_by_file and snapshot[name]["n"] not in duplicates)]
+        added_names = {entry["name"] for entry in added}
+        failed = [item for item in duplicates.values() if item["file"] in current and item["file"] not in added_names]
+        cloud_documents = [docnum for path, docnum in live_documents.items()
+                           if cloud_root and path_within(cloud_root, path)]
+        if not removed and not added and not cloud_documents:
+            return 0, 0, failed
+
+        update_task_status(job["task_id"], "processing",
+                           message=f"Applying {len(added)} new and {len(removed)} removed documents"
+                                   + (f", keeping {len(cloud_documents)} cloud documents..." if cloud_documents
+                                      else "..."),
+                           index_name=index_name)
+        taken_ids = set(ids_by_file.values())
+        indexed = 0
+        writer = ix.writer()
+
+        def keep_live_document(docnum):
+            """Index the stored text again, with the current schema."""
+            document = index_document_for_schema(ix, live.stored_fields(docnum))
+            if document["id"] in taken_ids:
+                return False
+            writer.add_document(**document)
+            taken_ids.add(document["id"])
+            return True
+
+        try:
+            for entry in removed:
+                doc_id = ids_by_file.get(entry["n"])
+                if doc_id is not None:
+                    writer.delete_by_term("id", doc_id)
+                    taken_ids.discard(doc_id)
+            for entry in added:
+                path = os.path.join(pdf_folder, entry["name"])
+                try:
+                    document = build_index_document(path, entry["name"])
+                    if document["id"] in taken_ids:
+                        raise DuplicateDocumentError("Duplicate file detected — error: already indexed")
+                    writer.update_document(**index_document_for_schema(ix, document))
+                    taken_ids.add(document["id"])
+                    indexed += 1
+                except Exception as error:
+                    message = str(error)
+                    if (not isinstance(error, DuplicateDocumentError) and path in live_documents
+                            and keep_live_document(live_documents[path])):
+                        message += " (its previous version stays in the index)"
+                    failed.append({"file": entry["name"], "error": message})
+            for docnum in cloud_documents:
+                keep_live_document(docnum)
+            writer.commit()
+        except BaseException:
+            writer.cancel()
+            raise
+        return indexed, len(removed), failed
+    finally:
+        if live is not None:
+            live.close()
 
 
 def apply_remote_rebuild(job_id, worker_name):
@@ -10648,8 +10761,9 @@ def apply_remote_rebuild(job_id, worker_name):
     staging = os.path.join(REMOTE_WORKER_STAGING_FOLDER, job_id)
     installed = False
     try:
-        if not os.path.isdir(index_path):
-            raise ValueError("The index no longer exists")
+        obstacle = remote_rebuild_obstacle(index_name)
+        if obstacle:
+            raise ValueError(obstacle.rstrip("."))
         max_bytes = min(REMOTE_WORKER_MAX_UPLOAD_BYTES * 4,
                         max(0, shutil.disk_usage(staging).free - REMOTE_WORKER_MIN_FREE_BYTES))
         summary = extract_index_archive(os.path.join(staging, REMOTE_WORKER_RESULT_NAME),
@@ -10660,16 +10774,18 @@ def apply_remote_rebuild(job_id, worker_name):
         added, removed, failed = apply_remote_changes(ix, job, manifest, summary)
         with ix.searcher() as searcher:
             document_count = searcher.doc_count()
+        obstacle = remote_rebuild_obstacle(index_name)  # That took a while.
+        if obstacle:
+            raise ValueError(obstacle.rstrip("."))
         backup_path = os.path.join(REMOTE_WORKER_STAGING_FOLDER, "previous", index_name)
         install_index_files(new_index_dir, index_path, backup_path, create_index_schema())
         installed = True
         ensure_document_metadata(index_name)
-        cloud_result = None
+        # The cloud documents are in the new index already. Changes in the cloud
+        # folder are the business of an ordinary sync with its own task.
+        cloud_sync_task_id = None
         if index_has_cloud_source(index_name, load_index_config(index_name)):
-            update_task_status(task_id, "processing", message="New index is live. Syncing cloud folder...",
-                               index_name=index_name)
-            cloud_result = sync_cloud_documents(index_name, task_id, reason="remote_rebuild",
-                                                manage_coordinator=False)
+            cloud_sync_task_id = queue_cloud_sync_task(index_name, reason="remote_rebuild")
         result = {
             "action": "remote_rebuild",
             "job_id": job_id,
@@ -10677,10 +10793,10 @@ def apply_remote_rebuild(job_id, worker_name):
             "document_count": document_count,
             "failed_files": [item["file"] for item in failed],
             "failed_details": failed,
-            "applied_on_server": {"added": len(added), "removed": len(removed)},
+            "applied_on_server": {"added": added, "removed": removed},
             "worker_seconds": summary.get("duration_seconds"),
             "previous_index_backup": backup_path,
-            "cloud_sync": cloud_result,
+            "cloud_sync_task_id": cloud_sync_task_id,
         }
         update_task_status(task_id, "done", message=f"Remote rebuild by '{worker_name}' completed.",
                            result=result, index_name=index_name)
@@ -10690,7 +10806,7 @@ def apply_remote_rebuild(job_id, worker_name):
         logger.error("Applying remote rebuild %s failed: %s", job_id, error, exc_info=True)
         remote_worker_store.finish_job(job_id, "failed", str(error))
         if installed:
-            message = f"The new index is live, but a later step failed: {error}. Run a cloud sync or 'verify' to finish."
+            message = f"The new index is live, but a later step failed: {error}. Run 'verify' to finish."
         else:
             message = f"Remote rebuild could not be applied: {error}. The index is unchanged."
         fail_remote_job_task(job, message)

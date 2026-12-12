@@ -63,13 +63,15 @@ Use one token per computer. Two programs with the same token would take the job 
 - **Interruptions.** Short connection losses and server restarts do not matter. If the worker restarts or is silent for 15 minutes, the job goes back to the queue and starts again later. Downloaded PDFs are cached, so the second attempt is faster. After five attempts the job fails and the index stays as it was.
 - **Server updates.** A job that waits or runs on a worker does not count as a running document job, so it does not block an automatic deploy.
 - **GPU.** The panel lists a worker's GPU for information. Text extraction and indexing use only the CPU.
-- **Cloud documents.** Only PDFs stored on the server are sent to the worker. For an index that also has a cloud folder, the server adds the cloud documents itself right after the switch; until then a search does not find them. Indexes with cloud documents only cannot be rebuilt remotely.
+- **Cloud documents.** Only PDFs stored on the server are sent to the worker. For an index that also has a cloud folder, the new index keeps the cloud documents of the current one, and an ordinary cloud sync starts after the switch. Indexes with cloud documents only cannot be rebuilt remotely.
+- **Unreadable files.** The server tries the files that the worker could not read itself. If that fails too, the document of the current index is kept. The finished task lists these files.
+- **Changed settings.** A job ends without a change if its index becomes cloud-only, if its worker is removed, or if the server cannot find the PDF folder any more.
 - **Previous index.** The index before the last remote rebuild stays in `.remote-workers/previous/<index>` inside the index folder. You can delete it.
 - **Disk space.** During a rebuild the server needs free space for about two more copies of the index.
 
 ## Security
 
-- A token allows its worker to see the PDFs of the job it is working on and to replace that index, nothing else. The server stores only a hash of it. **Remove** in the admin panel revokes it at once.
+- A token allows its worker to see the PDFs of the job it is working on, as they were when the job was started, and to replace that index, nothing else. The server stores only a hash of it. **Remove** in the admin panel revokes it at once.
 - Only administrators can add workers and start rebuilds.
 - The server does not trust the uploaded files. It accepts only plain index files, loads only known index data types from them, and checks that every document has the title and path of a PDF in the job. The document **text** comes from the worker, so only use computers you trust.
 - The worker's cache contains your PDFs until the next job or until you delete the volume. Use an encrypted disk on that computer, or remove the volume after the rebuild.

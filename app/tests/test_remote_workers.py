@@ -559,20 +559,252 @@ def test_restart_applies_an_uploaded_result(remote, tmp_path, monkeypatch):
     assert indexed_titles(remote.module) == ["a.pdf"]
 
 
-def test_failed_cloud_sync_after_the_install_is_reported_correctly(remote, tmp_path, monkeypatch):
+def index_folder(tmp_path):
+    return tmp_path / "ocr" / "converted" / "test_index"
+
+
+def rebuild(remote, tmp_path, client):
     from remote_worker import run_job
 
-    write_text_pdf(tmp_path / "ocr" / "converted" / "test_index" / "a.pdf", "Alpha")
+    started = remote.start_rebuild()
+    run_job(client, claim(client), str(tmp_path / "cache"), processes=1)
+    return remote.wait_for_task(started["task_id"])
+
+
+def found_titles(remote, query):
+    response = remote.app_client.get("/search", query_string={"index_name": "test_index", "q": query},
+                                     headers=BYPASS_HEADERS)
+    return sorted(hit["title"] for hit in response.get_json())
+
+
+def test_jobs_for_a_removed_worker_are_not_given_to_another(remote, tmp_path):
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Vertraulich")
+    target, _ = remote.add_worker("Target")
+    _, other = remote.add_worker("Other")
+    started = remote.start_rebuild(worker_id=target["id"])
+    assert remote.app_client.delete(f"/admin/remote-workers/{target['id']}", headers=BYPASS_HEADERS).status_code == 200
+    assert claim(other) is None
+    task = remote.module.task_status[started["task_id"]]
+    assert (task["status"], "removed" in task["message"]) == ("failed", True)
+
+
+@pytest.mark.parametrize("server_can_read_it", [True, False])
+def test_documents_the_worker_cannot_read_are_not_lost(remote, tmp_path, monkeypatch, server_can_read_it):
+    import remote_worker
+
+    for name, text in (("a.pdf", "Rechnung Alpha"), ("b.pdf", "Rechnung Beta")):
+        write_text_pdf(index_folder(tmp_path) / name, text)
+        remote.module.add_to_index("test_index", str(index_folder(tmp_path) / name), name)
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("no PDF library")
+
+    monkeypatch.setattr(remote_worker, "build_index_document", broken)
+    if not server_can_read_it:
+        monkeypatch.setattr(remote.module, "build_index_document", broken)
+    _, client = remote.add_worker()
+    task = rebuild(remote, tmp_path, client)
+    assert task["status"] == "done", task
+    assert task["result"]["document_count"] == 2
+    assert task["result"]["failed_files"] == ([] if server_can_read_it else ["a.pdf", "b.pdf"])
+    assert found_titles(remote, "Rechnung") == ["a.pdf", "b.pdf"]
+
+
+def test_worker_that_calls_everything_a_duplicate_loses_nothing(remote, tmp_path, monkeypatch):
+    import remote_worker
+
+    for name, text in (("a.pdf", "Rechnung Alpha"), ("b.pdf", "Rechnung Beta")):
+        write_text_pdf(index_folder(tmp_path) / name, text)
+        remote.module.add_to_index("test_index", str(index_folder(tmp_path) / name), name)
+    original = remote_worker.build_index_document
+    monkeypatch.setattr(remote_worker, "build_index_document",
+                        lambda *args, **kwargs: dict(original(*args, **kwargs), id="same", content=""))
+    _, client = remote.add_worker()
+    assert rebuild(remote, tmp_path, client)["status"] == "done"
+    assert "b.pdf" in found_titles(remote, "Beta")
+
+
+def test_missing_pdf_storage_is_not_a_mass_deletion(remote, tmp_path):
+    from remote_worker import download_files, run_job
+
+    folder = index_folder(tmp_path)
+    write_text_pdf(folder / "a.pdf", "Alpha")
+    remote.module.add_to_index("test_index", str(folder / "a.pdf"), "a.pdf")
     _, client = remote.add_worker()
     started = remote.start_rebuild()
-    monkeypatch.setattr(remote.module, "index_has_cloud_source", lambda *args: True)
-
-    def broken_sync(*args, **kwargs):
-        raise RuntimeError("cloud offline")
-
-    monkeypatch.setattr(remote.module, "sync_cloud_documents", broken_sync)
-    run_job(client, claim(client), str(tmp_path / "cache"), processes=1)
+    job = claim(client)
+    download_files(client, job, str(tmp_path / "cache"), lambda *args, **kwargs: None)
+    folder.rename(tmp_path / "unmounted")
+    run_job(client, job, str(tmp_path / "cache"), processes=1)
     task = remote.wait_for_task(started["task_id"])
     assert task["status"] == "failed"
-    assert "The new index is live" in task["message"]
+    assert "storage" in task["message"]
     assert indexed_titles(remote.module) == ["a.pdf"]
+    # Nor does a new job start from an empty list.
+    response = remote.app_client.post("/admin/remote-workers/jobs", json={"index_name": "test_index"},
+                                      headers=BYPASS_HEADERS)
+    assert (response.status_code, "storage" in response.get_json()["error"]) == (400, True)
+
+
+def test_worker_that_lost_its_job_cannot_deliver(remote, tmp_path, monkeypatch):
+    import remote_workers
+    from remote_worker import JobCancelled, run_job
+
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    _, slow = remote.add_worker("Slow")
+    other_worker, other = remote.add_worker("Other")
+    started = remote.start_rebuild()
+    job = claim(slow)
+    store = remote.module.remote_worker_store
+    update_job = store.update_job
+    taken_over = []
+
+    def update_after_reassignment(job_id, **fields):
+        if fields.get("state") == "uploaded" and not taken_over:
+            # The claim expires at the last moment, and another worker takes the job.
+            clock = store.clock
+            store.clock = lambda: clock() + remote_workers.JOB_WORKER_TIMEOUT_SECONDS + 1
+            store.expire_stale_jobs()
+            store.clock = clock
+            taken_over.append(claim(other))
+        return update_job(job_id, **fields)
+
+    monkeypatch.setattr(store, "update_job", update_after_reassignment)
+    with pytest.raises(JobCancelled):
+        run_job(slow, job, str(tmp_path / "cache"), processes=1)
+    assert taken_over[0]["id"] == job["id"]
+    assert taken_over[0]["lease"] != job["lease"]
+    assert store.get_job(job["id"])["claimed_by"] == other_worker["id"]
+    assert indexed_titles(remote.module) == []
+    run_job(other, taken_over[0], str(tmp_path / "cache2"), processes=1)
+    assert remote.wait_for_task(started["task_id"])["status"] == "done"
+
+
+def test_same_worker_cannot_use_an_earlier_claim(remote, tmp_path):
+    from remote_worker import JobCancelled
+
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    _, client = remote.add_worker()
+    remote.start_rebuild()
+    first, second = claim(client), claim(client)
+    assert first["id"] == second["id"]
+    for action, method in (("progress", "POST"), ("files/0", "GET"), ("result", "PUT")):
+        with pytest.raises(JobCancelled):
+            client.job_request(first, method, action)
+    client.job_request(first, "POST", "fail", json={"error": "late"})
+    assert remote.module.remote_worker_store.get_job(first["id"])["state"] == "claimed"
+    assert client.job_request(second, "GET", "files/0").status_code == 200
+
+
+def test_worker_gets_only_the_files_of_the_snapshot(remote, tmp_path):
+    from remote_worker import FileGone, run_job
+
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alter Inhalt")
+    _, client = remote.add_worker()
+    started = remote.start_rebuild()
+    job = claim(client)
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Neuer Inhalt, nicht fuer den Worker")
+    with pytest.raises(FileGone):
+        client.job_request(job, "GET", "files/0")
+    # The server indexes the new version itself.
+    run_job(client, job, str(tmp_path / "cache"), processes=1)
+    assert remote.wait_for_task(started["task_id"])["status"] == "done"
+    assert found_titles(remote, "Neuer") == ["a.pdf"]
+
+
+@pytest.mark.parametrize("moment", ["queued", "claimed", "uploaded"])
+def test_job_ends_when_the_index_becomes_cloud_only(remote, tmp_path, monkeypatch, moment):
+    from remote_worker import JobCancelled, run_job
+
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    _, client = remote.add_worker()
+    started = remote.start_rebuild()
+
+    def make_cloud_only():
+        remote.module.save_index_config("test_index", {"mode": "cloud"}, validate=False)
+
+    if moment == "queued":
+        make_cloud_only()
+        assert claim(client) is None
+    elif moment == "claimed":
+        job = claim(client)
+        make_cloud_only()
+        with pytest.raises(JobCancelled):
+            client.job_request(job, "GET", "files/0")
+    else:
+        enqueue = remote.module.task_queue.enqueue
+        monkeypatch.setattr(remote.module.task_queue, "enqueue",
+                            lambda *args: (make_cloud_only(), enqueue(*args)))
+        run_job(client, claim(client), str(tmp_path / "cache"), processes=1)
+    task = remote.wait_for_task(started["task_id"])
+    assert task["status"] == "failed"
+    assert "Only indexes with uploaded PDFs" in task["message"]
+    assert indexed_titles(remote.module) == []
+
+
+def test_upload_needs_a_length_and_free_disk_space(remote, tmp_path, monkeypatch):
+    write_text_pdf(index_folder(tmp_path) / "a.pdf", "Alpha")
+    _, client = remote.add_worker()
+    remote.start_rebuild()
+    job = claim(client)
+    monkeypatch.setattr(remote.module, "REMOTE_WORKER_MIN_FREE_BYTES", 10 ** 18)
+    with pytest.raises(RuntimeError, match="disk space"):
+        client.job_request(job, "PUT", "result", data=b"x")
+
+
+def test_result_summary_size_limit(tmp_path, monkeypatch):
+    import remote_workers
+
+    monkeypatch.setattr(remote_workers, "ARCHIVE_MAX_SUMMARY_BYTES", 5)
+    with pytest.raises(ValueError, match="summary is too large"):
+        remote_workers.extract_index_archive(_archive(tmp_path, [("summary.json", "file")]), str(tmp_path / "out"),
+                                             max_bytes=10_000)
+
+
+def test_hybrid_rebuild_keeps_cloud_documents(remote, tmp_path, monkeypatch):
+    """The cloud documents never disappear, also if the cloud folder is unavailable."""
+    module = remote.module
+    cloud_root = tmp_path / "cloud"
+    write_text_pdf(cloud_root / "reports" / "cloud.pdf", "Wolke gemeinsam")
+    write_text_pdf(index_folder(tmp_path) / "local.pdf", "Lokal gemeinsam")
+    module.add_to_index("test_index", str(index_folder(tmp_path) / "local.pdf"), "local.pdf")
+    module.save_index_config("test_index", {"mode": "hybrid", "cloud": {
+        "provider": "mounted_folder", "root_path": str(cloud_root), "sync_enabled": False}}, validate=False)
+    monkeypatch.setattr(module, "validate_index_config_for_save", lambda _config: None)
+    module.run_cloud_sync_task("test_index", "first-sync", "test")
+    assert module.task_status["first-sync"]["status"] == "done", module.task_status["first-sync"]
+    assert found_titles(remote, "gemeinsam") == ["cloud.pdf", "local.pdf"]
+    before = module.load_document_metadata("test_index")["documents"]
+
+    cloud_root.rename(tmp_path / "offline")
+    _, client = remote.add_worker()
+    task = rebuild(remote, tmp_path, client)
+    assert task["status"] == "done", task
+    assert task["result"]["document_count"] == 2
+    assert found_titles(remote, "gemeinsam") == ["cloud.pdf", "local.pdf"]
+    after = module.load_document_metadata("test_index")["documents"]
+    assert {key: entry["file_hash"] for key, entry in after.items()} == \
+        {key: entry["file_hash"] for key, entry in before.items()}
+    # The cloud folder gets its own, ordinary task. Its failure is visible there.
+    sync = remote.wait_for_task(task["result"]["cloud_sync_task_id"])
+    assert sync["status"] == "failed"
+    assert found_titles(remote, "gemeinsam") == ["cloud.pdf", "local.pdf"]
+
+
+def test_hybrid_rebuild_stops_if_the_cloud_documents_cannot_be_kept(remote, tmp_path, monkeypatch):
+    module = remote.module
+    write_text_pdf(index_folder(tmp_path) / "local.pdf", "Lokal")
+    module.save_index_config("test_index", {"mode": "hybrid", "cloud": {
+        "provider": "mounted_folder", "root_path": str(tmp_path / "cloud")}}, validate=False)
+    open_dir = module.index.open_dir
+
+    def unreadable(path, **kwargs):
+        if os.path.basename(str(path)) == "test_index":
+            raise OSError("input/output error")
+        return open_dir(path, **kwargs)
+
+    _, client = remote.add_worker()
+    monkeypatch.setattr(module.index, "open_dir", unreadable)
+    task = rebuild(remote, tmp_path, client)
+    assert task["status"] == "failed"
+    assert "cloud documents cannot be kept" in task["message"]
