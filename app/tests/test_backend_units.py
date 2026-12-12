@@ -3480,10 +3480,7 @@ def test_cloud_request_that_creates_something_is_not_sent_twice(backend_module, 
     onedrive.answers = [backend_module.requests.ConnectionError("reset")]
     with pytest.raises(backend_module.requests.ConnectionError):
         backend_module.microsoft_graph_json(onedrive.connection, "POST", "/me/drive/root/children", json={})
-    # 503 says that nothing was created.
-    onedrive.answers = [graph_error(503, "serviceNotAvailable"), FakeCloudResponse(201, {"id": "folder"})]
-    result = backend_module.microsoft_graph_json(onedrive.connection, "POST", "/me/drive/root/children", json={})
-    assert result == {"id": "folder"}
+    assert onedrive.waits == []
 
 
 def test_browser_requests_wait_only_briefly_for_the_cloud(backend_module, onedrive):
@@ -3516,18 +3513,40 @@ def test_retry_after_is_respected(backend_module, onedrive):
     assert onedrive.waits[1:] == [5]
 
 
-def test_change_by_path_is_not_repeated_after_a_timeout(backend_module, onedrive, tmp_path):
+@pytest.mark.parametrize("failure", ["timeout", 429, 503, 500])
+def test_change_by_path_is_sent_once(backend_module, onedrive, monkeypatch, tmp_path, failure):
+    """Somebody else may replace the file while we wait."""
+    timeout = backend_module.requests.Timeout
+    error = timeout if failure == "timeout" else RuntimeError
     local_file = tmp_path / "a.pdf"
     local_file.write_bytes(b"content")
-    onedrive.answers = [backend_module.requests.Timeout("slow")]
-    with pytest.raises(backend_module.requests.Timeout):
+
+    def answer():
+        return timeout("slow") if failure == "timeout" else graph_error(failure, "busy", headers={"Retry-After": "1"})
+
+    onedrive.answers = [answer()]
+    with pytest.raises(error):
         backend_module.delete_onedrive_file_by_path(onedrive.connection, "Tracked/a.pdf")
     # The upload looks up the folder first.
-    onedrive.answers = [FakeCloudResponse(200, {"id": "root"}), backend_module.requests.Timeout("slow")]
-    with pytest.raises(backend_module.requests.Timeout):
+    onedrive.answers = [FakeCloudResponse(200, {"id": "root"}), answer()]
+    with pytest.raises(error):
         backend_module.upload_onedrive_file_to_path(onedrive.connection, "a.pdf", str(local_file))
+    monkeypatch.setattr(backend_module, "refresh_dropbox_token_if_needed", lambda connection, force=False: connection)
+    onedrive.answers = [answer()]
+    with pytest.raises(error):
+        backend_module.delete_dropbox_file_by_path({"provider": "dropbox", "token": {}}, "Tracked/a.pdf")
     assert onedrive.waits == []
     assert onedrive.answers == []
+
+
+def test_onedrive_pdf_without_a_type_is_an_error(backend_module, onedrive, monkeypatch):
+    monkeypatch.setattr(backend_module, "ensure_onedrive_remote_folder_path", lambda *_args: {})
+    children = [{"name": "notes.pdf", "package": {}}, {"name": "odd"}, {"id": "1", "name": "a.pdf", "file": {}}]
+    onedrive.answers = [FakeCloudResponse(200, {"value": children})]
+    assert [item["title"] for item in backend_module.list_onedrive_pdf_files(onedrive.connection, "")] == ["a.pdf"]
+    onedrive.answers = [FakeCloudResponse(200, {"value": [{"id": "1", "name": "a.pdf"}]})]
+    with pytest.raises(RuntimeError, match="incomplete file list"):
+        backend_module.list_onedrive_pdf_files(onedrive.connection, "")
 
 
 @pytest.mark.parametrize("last_page", [{}, {"value": None}, {"error": "odd"}])
@@ -3709,6 +3728,9 @@ def test_aborted_cloud_sync_continues_where_it_stopped(mirrored_index):
     task = mirrored_index.sync("aborted")
     assert task["status"] == "failed"
     assert "HTTP 503" in task["message"]
+    assert task["result"]["added_files"] == ["drive/a.pdf", "drive/b.pdf"]
+    assert [item["file"] for item in task["result"]["failed_details"]] == \
+        ["drive", "c.pdf", "d.pdf", "e.pdf", "f.pdf"]
     assert mirrored_index.downloads == ["a.pdf", "b.pdf"]
     # What was downloaded before the outage is searchable already.
     assert mirrored_index.titles("gemeinsam") == ["a.pdf", "b.pdf"]
@@ -3741,6 +3763,41 @@ def test_files_that_always_fail_do_not_keep_the_others_waiting(mirrored_index):
     mirrored_index.broken = {f"{name}.pdf": odd for name in "abcd"}
     assert mirrored_index.sync("odd")["status"] == "failed"
     assert mirrored_index.titles("gemeinsam") == ["e.pdf", "f.pdf"]
+
+
+def test_every_failed_file_gets_its_turn(mirrored_index):
+    mirrored_index.texts = {f"{name}.pdf": f"gemeinsam {name}" for name in "abcdef"}
+    odd = mirrored_index.module.CloudRequestError("Microsoft Graph", graph_error(500, "UnknownError"))
+    mirrored_index.broken = {f"{name}.pdf": odd for name in "abcdef"}
+    for task_id in ("first", "second"):
+        assert mirrored_index.sync(task_id)["status"] == "failed"
+    # Now every file has failed once. Half of them work again.
+    mirrored_index.broken = {f"{name}.pdf": odd for name in "abc"}
+    for task_id in ("third", "fourth"):
+        mirrored_index.sync(task_id)
+    assert mirrored_index.titles("gemeinsam") == ["d.pdf", "e.pdf", "f.pdf"]
+
+
+def test_sync_released_by_the_coordinator_still_continues_after_a_restart(mirrored_index, monkeypatch):
+    module = mirrored_index.module
+    paused_tasks = []
+    build = module.build_index_document
+
+    def waited(_index_name, task_id, *_args, **_kwargs):
+        module.clear_paused_indexing_task(task_id)  # What the coordinator does after a wait.
+        return True, 0.0
+
+    def recording_build(*args, **kwargs):
+        paused_tasks.append(list(module.list_paused_indexing_tasks()))
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(module, "wait_before_indexing_task", waited)
+    monkeypatch.setattr(module, "pause_indexing_batch", waited)
+    monkeypatch.setattr(module, "build_index_document", recording_build)
+    mirrored_index.texts = {"a.pdf": "eins", "b.pdf": "zwei"}
+    assert mirrored_index.sync("sync")["status"] == "done"
+    assert paused_tasks == [["sync"], ["sync"]]
+    assert module.list_paused_indexing_tasks() == {}
 
 
 def test_provider_errors_that_concern_one_item(backend_module):

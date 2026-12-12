@@ -2016,25 +2016,19 @@ def cloud_retry_delays():
     return CLOUD_RETRY_DELAYS_SECONDS[:1] if has_request_context() else CLOUD_RETRY_DELAYS_SECONDS
 
 
-def cloud_response_is_temporary_failure(response, repeatable):
-    """
-    Whether the same request may succeed a little later. After 429 and 503 the
-    provider did not process it. After other server errors it may have, so only
-    requests that can safely run twice are repeated.
-    """
+def cloud_response_is_temporary_failure(response):
+    """Whether the same request may succeed a little later."""
     status_code = response.status_code
     if status_code < 400 or status_code == 401:
         return False
-    if status_code in {429, 503}:
+    if status_code in {408, 429, 500, 502, 503, 504}:
         return True
+    message = graph_error_message(response).strip().lower()
     if status_code == 403:
         # Google Drive reports its rate limits this way.
-        return "rate limit" in graph_error_message(response).lower()
+        return "rate limit" in message
     # Microsoft Graph reports some temporary problems as "UnknownError" only.
-    return repeatable and (
-        status_code in {408, 500, 502, 504}
-        or (status_code != 404 and graph_error_message(response).strip().lower() == "unknownerror")
-    )
+    return status_code != 404 and message == "unknownerror"
 
 
 class CloudRequestError(RuntimeError):
@@ -2047,7 +2041,7 @@ class CloudRequestError(RuntimeError):
         self.concerns_one_item = (
             400 <= response.status_code < 500
             and response.status_code != 401
-            and not cloud_response_is_temporary_failure(response, repeatable=True)
+            and not cloud_response_is_temporary_failure(response)
         )
 
 
@@ -2070,9 +2064,8 @@ def send_cloud_request(send, repeatable=True):
     Call `send()` and repeat it after temporary errors. Returns the last response,
     also if it is still an error, or raises the last connection error.
 
-    `repeatable` says that a second run does no harm if the first one succeeded
-    without us knowing. That is wrong for a change addressed by path: somebody else
-    may have put a new file there in the meantime.
+    A change addressed by path is not `repeatable`, whatever the error was: somebody
+    else may put a new file there while we wait.
     """
     in_request = has_request_context()
     longest_wait = CLOUD_RETRY_MAX_WAIT_IN_REQUEST_SECONDS if in_request else CLOUD_RETRY_MAX_WAIT_SECONDS
@@ -2085,7 +2078,7 @@ def send_cloud_request(send, repeatable=True):
                 raise
             reason = type(error).__name__
         else:
-            if delay is None or not cloud_response_is_temporary_failure(response, repeatable):
+            if delay is None or not repeatable or not cloud_response_is_temporary_failure(response):
                 return response
             delay = max(delay, retry_after_seconds(response))
             if delay > longest_wait:
@@ -2322,6 +2315,9 @@ def list_onedrive_pdf_files(connection, remote_root_path):
             name = str(child.get("name") or "").strip()
             if not name or name.startswith("._") or name == CLOUD_INTERNAL_FOLDER:
                 continue
+            if name.lower().endswith(".pdf") and not any(
+                    isinstance(child.get(kind), dict) for kind in ("file", "folder", "package", "remoteItem")):
+                raise RuntimeError("The cloud provider returned an incomplete file list")
             child_relative_path = join_cloud_path(relative_parent, name)
             child_remote_path = join_cloud_path(current_remote_path, name)
             if isinstance(child.get("folder"), dict):
@@ -3020,7 +3016,7 @@ def load_provider_sync_manifest(root_path):
     `files` describes the files as they are in the index, by relative path. A file
     that is downloaded but not yet indexed has only `index_pending` with its
     description. Versions that do not know this field then download it again.
-    `failing` lists the files whose last download failed.
+    `failing` lists the files whose last download failed, the latest attempt last.
     """
     path = provider_sync_manifest_path(root_path)
     payload = {}
@@ -3046,7 +3042,7 @@ def save_provider_sync_manifest(root_path, manifest):
     payload = {
         "version": 1,
         "files": manifest.get("files") if isinstance(manifest, dict) and isinstance(manifest.get("files"), dict) else {},
-        "failing": sorted(manifest.get("failing") or []) if isinstance(manifest, dict) else [],
+        "failing": list(manifest.get("failing") or []) if isinstance(manifest, dict) else [],
         "updated_at": utc_now_iso(),
     }
     fd, temp_path = tempfile.mkstemp(
@@ -3112,9 +3108,11 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
     }
     manifest = load_provider_sync_manifest(root_path)
     manifest_files = manifest["files"]
-    failing = manifest["failing"] = set(manifest["failing"]) & set(remote_by_relative_path)
-    # Files that failed last time go last, so they cannot keep the others waiting.
-    remote_files.sort(key=lambda item: item["relative_path"] in failing)
+    failing = manifest["failing"] = [path for path in manifest["failing"] if path in remote_by_relative_path]
+    # Files that failed go last, the latest attempt at the very end. So files that
+    # always fail cannot keep the others waiting.
+    retry_order = {relative_path: position for position, relative_path in enumerate(failing)}
+    remote_files.sort(key=lambda item: retry_order.get(item["relative_path"], -1))
 
     downloaded_files = []
     removed_local_files = []
@@ -3154,7 +3152,9 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
                 download_remote_file(connection, remote_item, local_path)
             except (RuntimeError, requests.RequestException) as error:
                 logger.warning("Failed to download a cloud file: %s", error)
-                failing.add(relative_path)
+                if relative_path in retry_order:
+                    failing.remove(relative_path)
+                failing.append(relative_path)
                 failed_downloads.append({"file": relative_path, "error": str(error)})
                 # One broken file must not stop the others, but a broken connection must.
                 if not getattr(error, "concerns_one_item", False):
@@ -3163,7 +3163,8 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
                         connection_error = str(error)
                 continue
             consecutive_failures = 0
-            failing.discard(relative_path)
+            if relative_path in retry_order:
+                failing.remove(relative_path)
             manifest_files[relative_path] = {"index_pending": {
                 "remote_item_id": remote_item.get("remote_item_id"),
                 "remote_path": remote_item.get("remote_path"),
@@ -7265,6 +7266,24 @@ def provider_sync_has_no_document_changes(provider_sync_result, provider_unchang
     return checked_remote_files == len(provider_unchanged_relative_paths)
 
 
+class CloudSyncInterrupted(RuntimeError):
+    """The connection failed, but `result` is in the index."""
+
+    def __init__(self, message, result):
+        super().__init__(message)
+        self.result = result
+
+
+def save_cloud_sync_checkpoint(index_name, task_id, reason):
+    """Until this is cleared, a restart continues the sync."""
+    save_paused_indexing_task(task_id, {
+        "job_type": "cloud_sync",
+        "phase": "running",
+        "index_name": index_name,
+        "reason": reason,
+    })
+
+
 def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordinator=True):
     config = load_index_config(index_name)
     if not index_has_cloud_source(index_name, config):
@@ -7370,6 +7389,7 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
             },
             result_updates=result_updates,
         )
+        save_cloud_sync_checkpoint(index_name, task_id, reason)  # The coordinator cleared it.
         cloud_index_coordinator_started = True
         update_task_status(
             task_id,
@@ -7505,7 +7525,7 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                 for item in cloud_files[position + 1:]
             ]
             if cloud_index_coordinator_started or not manage_coordinator:
-                pause_indexing_batch(
+                paused, _ = pause_indexing_batch(
                     index_name,
                     task_id,
                     CLOUD_INDEX_JOB_TYPE,
@@ -7519,6 +7539,8 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                         "remaining_files": remaining_files,
                     },
                 )
+                if paused and manage_coordinator:
+                    save_cloud_sync_checkpoint(index_name, task_id, reason)
 
         if writer:
             writer.commit()
@@ -7526,8 +7548,6 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
         if metadata_changed or added_files or updated_files or removed_files or deduplicated_files:
             save_document_metadata(index_name, metadata_payload)
         finish_provider_index_update(provider_sync_result, failed_files)
-        if (provider_sync_result or {}).get("connection_error"):
-            raise RuntimeError(provider_sync_result["connection_error"])
     except Exception:
         if writer:
             try:
@@ -7536,7 +7556,7 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                 logger.warning("Failed to cancel cloud sync writer", exc_info=True)
         raise
 
-    return {
+    result = {
         "added_files": added_files,
         "updated_files": updated_files,
         "removed_files": removed_files,
@@ -7550,6 +7570,10 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
         "provider_sync": provider_sync_result,
         "coordinator_job_type": CLOUD_INDEX_JOB_TYPE if cloud_index_coordinator_started else None,
     }
+    connection_error = (provider_sync_result or {}).get("connection_error")
+    if connection_error:
+        raise CloudSyncInterrupted(connection_error, result)
+    return result
 
 
 cloud_sync_scheduler_lock = threading.Lock()
@@ -7588,12 +7612,7 @@ def queue_cloud_sync_task(index_name, reason="scheduled"):
 
 def run_cloud_sync_task(index_name, task_id, reason="scheduled"):
     try:
-        save_paused_indexing_task(task_id, {
-            "job_type": "cloud_sync",
-            "phase": "downloading",
-            "index_name": index_name,
-            "reason": reason,
-        })
+        save_cloud_sync_checkpoint(index_name, task_id, reason)
         update_task_status(task_id, CLOUD_DOWNLOAD_TASK_STATUS, message="Syncing cloud folder...", result={
             "reason": reason
         }, index_name=index_name)
@@ -7623,9 +7642,14 @@ def run_cloud_sync_task(index_name, task_id, reason="scheduled"):
         clear_paused_indexing_task(task_id)
         update_index_cloud_sync_state(index_name, "failed", str(e), task_id=task_id)
         existing_result = task_status.get(task_id, {}).get("result") or {}
+        partial_result = e.result if isinstance(e, CloudSyncInterrupted) else {}
         update_task_status(task_id, "failed", message=f"Cloud sync failed: {e}", result={
+            **partial_result,
             "reason": reason,
-            "failed_details": [{"file": cloud_display_root_name(index_name), "error": str(e)}],
+            "failed_details": [
+                {"file": cloud_display_root_name(index_name), "error": str(e)},
+                *partial_result.get("failed_details", []),
+            ],
         }, index_name=index_name)
         coordinator_job_type = existing_result.get("coordinator_job_type")
         if coordinator_job_type or coordinator_call("task_has_lease", task_id, default=False):
