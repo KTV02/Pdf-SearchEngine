@@ -20,7 +20,7 @@ This page describes the automated deployment of the maintainer's installation an
 
 `scripts/deploy.sh <tag>` runs on the server and does everything in order:
 
-1. **Preflight, nothing changes yet.** The script checks that the installed deploy bundle matches the release. It validates the Compose configuration together with the local override and refuses published ports beyond loopback, host networking and privileged containers. It pulls the images and waits while uploads, OCR or indexing jobs are queued or running. A cloud sync that is still downloading files does not delay the deploy: it continues after the restart.
+1. **Preflight, nothing changes yet.** The script checks that the installed deploy bundle matches the release. It validates the Compose configuration together with the local override and refuses published ports beyond loopback, host networking and privileged containers. It pulls the images and waits while uploads, OCR or indexing jobs are queued or running. A cloud sync that is still downloading files does not delay the deploy: it continues after the restart, also if it was started manually.
 2. **Remember** the tag of the running backend in `state/previous-tag`.
 3. **Switch** with `docker compose up -d --wait`. This waits for the container health checks and times out after 600 seconds by default.
 4. **Verify** with `scripts/smoke-test.sh`:
