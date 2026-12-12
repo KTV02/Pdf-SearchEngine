@@ -68,6 +68,8 @@ Each index can use standalone local storage, a cloud source, or a hybrid mode. T
 
 Set `BACKUP_ENABLED=true`, `BACKUP_INTERVAL_HOURS`, `BACKUP_RETENTION_COUNT`, and optionally `BACKUP_STORAGE_HOST_PATH` to enable scheduled snapshots, or use the Admin interface to run a backup. Snapshots can contain documents and credentials. Store them somewhere private and test restores independently; a backup on the same disk does not protect against disk loss.
 
+A complete index rebuild, for example after a change of the tokenizer, can run on another, faster computer. See [remote index workers](docs/remote-workers.md).
+
 ## PDF previews
 
 **Preview PDF** uses the browser's PDF viewer and streams the original file with HTTP byte ranges. The backend checks index access on each request and reuses the document path while the Whoosh index directory revision remains current. **Preview Page** finds the keyword in the PDF and opens the matching page. **Low Data Preview** shows grayscale page images and requests them one at a time as you scroll. The existing PDF download actions are available in either mode.
