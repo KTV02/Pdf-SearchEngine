@@ -3259,37 +3259,50 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
             # `finish_provider_index_update`.
             removed_local_files.append(relative_path)
 
+        def needs_download(remote_item, manifest_entry):
+            pending_entry = manifest_entry.get("index_pending")
+            return (not os.path.exists(cloud_local_document_path(root_path, remote_item["relative_path"]))
+                    or cloud_remote_item_changed(remote_item, pending_entry or manifest_entry))
+
+        # Google Drive edits and deletions use the id in the manifest. A download
+        # may put another file where the indexed document came from (also if its
+        # local copy is gone already), so until the manifest names the new file,
+        # the id is not certain: save that once before the downloads start. Entries
+        # whose file is not replaced in the end get their previous state back.
+        previous_entries = {}
+        if provider == GOOGLE_DRIVE_CLOUD_PROVIDER:
+            for remote_item in remote_files:
+                relative_path = remote_item["relative_path"]
+                manifest_entry = manifest_files.get(relative_path) or {}
+                if indexed_item_id(manifest_entry) and needs_download(remote_item, manifest_entry):
+                    previous_entries[relative_path] = manifest_entry
+                    manifest_files[relative_path] = {"indexed_item_id": None, "index_pending": {
+                        "remote_item_id": None, "download_started_at": utc_now_iso()}}
+            if previous_entries:
+                save_provider_sync_manifest(root_path, manifest)
+                last_saved = time.monotonic()
+
         for remote_item in remote_files:
             relative_path = remote_item["relative_path"]
             local_path = cloud_local_document_path(root_path, relative_path)
-            manifest_entry = manifest_files.get(relative_path) or {}
+            manifest_entry = previous_entries.get(relative_path) or manifest_files.get(relative_path) or {}
             pending_entry = manifest_entry.get("index_pending")
-            if (
-                os.path.exists(local_path)
-                and not cloud_remote_item_changed(remote_item, pending_entry or manifest_entry)
-            ):
+            if not needs_download(remote_item, manifest_entry):
                 (downloaded_files if pending_entry else unchanged_files).append(relative_path)
                 continue
             if connection_error:
                 failed_downloads.append({"file": relative_path, "error": "Not downloaded, the connection failed before"})
+                if relative_path in previous_entries:
+                    manifest_files[relative_path] = previous_entries[relative_path]
                 continue
 
-            if (provider == GOOGLE_DRIVE_CLOUD_PROVIDER and os.path.exists(local_path)
-                    and indexed_item_id(manifest_entry)):
-                # The download replaces the file of the indexed document. Until the
-                # manifest says which file it is now, an edit or a deletion must not
-                # use the id of the previous one: save that before the file changes.
-                manifest_files[relative_path] = {"indexed_item_id": None, "index_pending": {
-                    "remote_item_id": None, "download_started_at": utc_now_iso()}}
-                save_provider_sync_manifest(root_path, manifest)
-                last_saved = time.monotonic()
             try:
                 download_remote_file(connection, remote_item, local_path)
             except (RuntimeError, requests.RequestException) as error:
                 logger.warning("Failed to download a cloud file: %s", error)
                 # The download did not replace the file (it is moved into place last).
-                if manifest_entry:
-                    manifest_files[relative_path] = manifest_entry
+                if relative_path in previous_entries:
+                    manifest_files[relative_path] = previous_entries[relative_path]
                 failing.pop(relative_path, None)
                 failing[relative_path] = None
                 failed_downloads.append({"file": relative_path, "error": str(error)})
