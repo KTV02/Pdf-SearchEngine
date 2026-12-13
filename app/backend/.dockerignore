@@ -3,6 +3,9 @@
 !app.py
 !browser_security.py
 !convert_folder.py
+!indexing.py
+!remote_workers.py
+!remote_worker.py
 !job_coordinator.py
 !request_identity.py
 !task_queue.py

@@ -15,7 +15,12 @@ RUN python -m pip install --no-cache-dir --no-build-isolation --only-binary=lxml
 # Create folders
 RUN mkdir -p ocr/converted/uploads index_folder tmp
 
-COPY app.py browser_security.py convert_folder.py job_coordinator.py request_identity.py task_queue.py ./
+COPY app.py browser_security.py convert_folder.py indexing.py job_coordinator.py remote_worker.py remote_workers.py request_identity.py task_queue.py ./
+
+# Image tag, set by the pipeline. The admin panel shows it, so that a remote index
+# worker can run the same image. Last, so it does not invalidate cached layers.
+ARG PDFSEARCH_VERSION=""
+ENV PDFSEARCH_VERSION=${PDFSEARCH_VERSION}
 
 # Expose Flask port
 ENV PDFSEARCH_BIND_ADDRESS=0.0.0.0

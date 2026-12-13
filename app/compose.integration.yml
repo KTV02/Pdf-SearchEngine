@@ -6,7 +6,10 @@ name: pdfsearch-integration
 services:
   backend:
     image: pdfsearch-ci-backend:local
-    build: ./backend
+    build:
+      context: ./backend
+      args:
+        PDFSEARCH_VERSION: ${PDFSEARCH_VERSION:-}
     environment:
       PDFSEARCH_TEST_MODE: "true"
       TEST_BYPASS_TOKEN: ${INTEGRATION_BYPASS_TOKEN:?Run scripts/run_integration_tests.sh}

@@ -16,11 +16,13 @@ class TaskQueueManager:
             if index_name in self.queues:
                 return
 
-            self.queues[index_name] = queue.Queue()
-            self.locks[index_name] = threading.Lock()
-            thread = threading.Thread(target=self._worker, args=(index_name,), daemon=True)
-            self.threads[index_name] = thread
+            index_queue, lock = queue.Queue(), threading.Lock()
+            thread = threading.Thread(target=self._worker, args=(index_name, index_queue, lock), daemon=True)
+            # If this fails, the next attempt starts from scratch.
             thread.start()
+            self.locks[index_name] = lock
+            self.threads[index_name] = thread
+            self.queues[index_name] = index_queue
 
     def get_lock(self, index_name):
         self._ensure_queue(index_name)
@@ -30,12 +32,11 @@ class TaskQueueManager:
         self._ensure_queue(index_name)
         self.queues[index_name].put((task_func, args, kwargs))
 
-    def _worker(self, index_name):
-        q = self.queues[index_name]
+    def _worker(self, index_name, q, lock):
         while True:
             try:
                 task_func, args, kwargs = q.get()
-                with self.locks[index_name]:
+                with lock:
                     task_func(*args, **kwargs)
             except Exception as e:
                 logger.error(f"Task execution failed for index '{index_name}': {e}", exc_info=True)

@@ -2538,17 +2538,19 @@ def test_api_cloud_provider_update_and_delete_use_remote_cloud_path(
     monkeypatch.setattr(
         backend_module,
         upload_func,
-        lambda connection, remote_path, local_path, content_type="application/octet-stream": uploads.append(
+        lambda connection, remote_path, local_path, content_type="application/octet-stream", **_kwargs: uploads.append(
             (remote_path, local_path, content_type)
         ) or {"remote_path": remote_path},
     )
     monkeypatch.setattr(
         backend_module,
         delete_func,
-        lambda connection, remote_path: deletes.append(remote_path) or {"remote_path": remote_path, "deleted": True},
+        lambda connection, remote_path, *_args: deletes.append(remote_path) or {"remote_path": remote_path, "deleted": True},
     )
     local_pdf = tmp_path / "updated.pdf"
     write_text_pdf(local_pdf, "updated document")
+    root_path = backend_module.load_index_config("test_index")["cloud"]["root_path"]
+    backend_module.save_provider_sync_manifest(root_path, {"files": {"one/test.pdf": {"remote_item_id": "item"}}})
 
     update_result = backend_module.sync_cloud_provider_document_update(
         "test_index",
@@ -3619,6 +3621,35 @@ def test_parallel_syncs_renew_a_token_once(backend_module, onedrive, monkeypatch
     assert (stored["status"], stored["token"]["access_token"]) == ("connected", "renewed")
 
 
+def test_parallel_syncs_share_a_failed_token_refresh(backend_module, onedrive, monkeypatch):
+    attempts = []
+
+    def fake_post(url, data=None, timeout=None):
+        attempts.append(url)
+        threading.Event().wait(0.05)
+        return graph_error(503, "busy")
+
+    monkeypatch.setattr(backend_module.requests, "post", fake_post)
+    errors = []
+
+    def refresh():
+        try:
+            backend_module.refresh_onedrive_token_if_needed(dict(onedrive.connection), force=True)
+        except RuntimeError as error:
+            errors.append(str(error))
+
+    threads = [threading.Thread(target=refresh) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(attempts) == len(backend_module.CLOUD_RETRY_DELAYS_SECONDS) + 1
+    assert errors == ["Unable to refresh OneDrive connection: busy"] * 3
+    # A later call tries again.
+    refresh()
+    assert len(attempts) == 2 * (len(backend_module.CLOUD_RETRY_DELAYS_SECONDS) + 1)
+
+
 def test_failed_token_refresh_keeps_a_new_login(backend_module, onedrive, monkeypatch):
     def fake_post(url, data=None, timeout=None):
         # The user logs in again while the old login is being renewed.
@@ -3780,24 +3811,85 @@ def test_every_failed_file_gets_its_turn(mirrored_index):
 
 def test_sync_released_by_the_coordinator_still_continues_after_a_restart(mirrored_index, monkeypatch):
     module = mirrored_index.module
-    paused_tasks = []
-    build = module.build_index_document
+    answers = [{"restricted": True}, {"restricted": False}]
+    saved = []
 
-    def waited(_index_name, task_id, *_args, **_kwargs):
-        module.clear_paused_indexing_task(task_id)  # What the coordinator does after a wait.
-        return True, 0.0
+    class Coordinator:
+        enabled, job_api_active = True, False
+        default_seconds_per_document = wrapup_seconds = poll_seconds = 0
 
-    def recording_build(*args, **kwargs):
-        paused_tasks.append(list(module.list_paused_indexing_tasks()))
-        return build(*args, **kwargs)
+        def get_status(self):
+            return answers.pop(0) if answers else {"restricted": False}
 
-    monkeypatch.setattr(module, "wait_before_indexing_task", waited)
-    monkeypatch.setattr(module, "pause_indexing_batch", waited)
-    monkeypatch.setattr(module, "build_index_document", recording_build)
+        def notify(self, action, _payload):
+            saved.append((action, [state["job_type"] for state in module.list_paused_indexing_tasks().values()]))
+
+    monkeypatch.setattr(module, "job_coordinator", Coordinator())
     mirrored_index.texts = {"a.pdf": "eins", "b.pdf": "zwei"}
     assert mirrored_index.sync("sync")["status"] == "done"
-    assert paused_tasks == [["sync"], ["sync"]]
-    assert module.list_paused_indexing_tasks() == {}
+    job_type = module.CLOUD_INDEX_JOB_TYPE
+    assert saved == [("task_blocked", [job_type]), ("task_resumed", [job_type]), ("task_started", [job_type]),
+                     ("task_finished", [])]
+
+
+def test_renamed_pdf_gets_a_new_virtual_path_and_years(backend_module):
+    folder = Path(backend_module.PDF_FOLDER) / "test_index"
+    write_text_pdf(folder / "2024_original.pdf", "Angebot")
+    backend_module.add_to_index("test_index", str(folder / "2024_original.pdf"), "2024_original.pdf")
+    entry, = backend_module.ensure_document_metadata("test_index")["documents"].values()
+    assert (entry["virtual_path"], entry["years"]) == (
+        backend_module.build_standalone_virtual_path("2024_original.pdf"), "2024")
+
+    (folder / "2024_original.pdf").rename(folder / "renamed.pdf")
+    ix, _ = backend_module.create_or_open_index("test_index", check_access=False)
+    document = backend_module.build_index_document(str(folder / "renamed.pdf"), "renamed.pdf")
+    writer = ix.writer()
+    writer.update_document(**backend_module.index_document_for_schema(ix, document))
+    writer.commit()
+    renamed, = backend_module.ensure_document_metadata("test_index")["documents"].values()
+    assert renamed["id"] == entry["id"]
+    assert (renamed["title"], renamed["virtual_path"], renamed["years"]) == (
+        "renamed.pdf", backend_module.build_standalone_virtual_path("renamed.pdf"), [])
+    assert renamed["path"] == str(folder / "renamed.pdf")
+
+
+def test_two_cloud_files_with_the_same_name(mirrored_index, monkeypatch):
+    """Google Drive allows that."""
+    module = mirrored_index.module
+    list_files, download = module.list_onedrive_pdf_files, module.download_onedrive_file
+    failures = [RuntimeError("busy")]
+
+    def failing_once(*args):
+        if failures:
+            raise failures.pop()
+        download(*args)
+
+    monkeypatch.setattr(module, "list_onedrive_pdf_files", lambda *args: list_files(*args) * 2)
+    monkeypatch.setattr(module, "download_onedrive_file", failing_once)
+    mirrored_index.texts = {"a.pdf": "eins"}
+    for task_id in ("first", "second"):
+        assert mirrored_index.sync(task_id)["status"] == "done"
+        mirrored_index.texts["a.pdf"] += " neu"
+    failures.append(RuntimeError("busy"))
+    assert mirrored_index.sync("third")["status"] == "done"
+    assert mirrored_index.sync("fourth")["status"] == "done"
+    assert mirrored_index.titles("neu") == ["a.pdf"]
+
+
+@pytest.mark.parametrize("task", ["rebuild", "verify"])
+def test_rebuild_and_verify_report_an_interrupted_cloud_sync(mirrored_index, task):
+    module = mirrored_index.module
+    mirrored_index.texts = {f"{name}.pdf": f"gemeinsam {name}" for name in "abcd"}
+    mirrored_index.broken = {f"{name}.pdf": RuntimeError("busy") for name in "bcd"}
+    mirrored_index.task_id = task
+    if task == "rebuild":
+        module.perform_maintenance_task("test_index", "rebuild", task)
+    else:
+        module.run_verify_index_task("test_index", task)
+    status = module.task_status[task]
+    assert status["status"] == "failed"
+    assert status["result"]["cloud_sync"]["failed_files"] == ["b.pdf", "c.pdf", "d.pdf"]
+    assert mirrored_index.titles("gemeinsam") == ["a.pdf"]
 
 
 def test_provider_errors_that_concern_one_item(backend_module):
@@ -3920,3 +4012,26 @@ def test_downloading_cloud_sync_does_not_hold_up_a_deploy(mirrored_index, monkey
     module.cloud_sync_index_state["test_index"] = {"task_id": "active"}
     module.update_task_status("active", module.CLOUD_DOWNLOAD_TASK_STATUS, index_name="test_index")
     assert module.cloud_sync_task_active("test_index")
+
+
+def test_task_queue_works_again_after_its_thread_could_not_start(monkeypatch):
+    import task_queue
+
+    manager, done = task_queue.TaskQueueManager(), threading.Event()
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", lambda _thread: (_ for _ in ()).throw(RuntimeError("no thread")))
+        with pytest.raises(RuntimeError, match="no thread"):
+            manager.enqueue("test_index", done.set)
+    manager.enqueue("test_index", done.set)
+    assert done.wait(5)
+
+
+@pytest.mark.parametrize("damage", ["{", '{"mode": "hybrid", "cloud": null}'])
+def test_failed_cloud_sync_does_not_overwrite_damaged_settings(backend_module, damage):
+    """Saving the defaults would turn the index into a standalone one."""
+    backend_module.create_or_open_index("test_index", check_access=False)
+    path = Path(backend_module.get_index_config_path("test_index"))
+    path.write_text(damage)
+    backend_module.run_cloud_sync_task("test_index", "sync", "test")
+    assert backend_module.task_status["sync"]["status"] == "failed"
+    assert path.read_text() == damage

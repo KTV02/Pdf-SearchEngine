@@ -685,3 +685,74 @@ form.disabled {
     pointer-events: none;
     opacity: 0.6;
 }
+
+.remote-workers {
+    margin-top: 32px;
+    border-top: 1px solid #ddd;
+    padding-top: 12px;
+}
+
+.remote-workers summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+
+.remote-workers-hint {
+    font-weight: normal;
+    color: #777;
+    font-size: 13px;
+}
+
+.remote-workers[open] > *:not(summary) {
+    margin-top: 12px;
+}
+
+.remote-worker-card,
+.remote-worker-job {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    align-items: center;
+    padding: 8px 10px;
+    border: 1px solid #e3e3e3;
+    border-radius: 6px;
+}
+
+.remote-worker-card button,
+.remote-worker-job button {
+    margin-left: auto;
+}
+
+.remote-worker-meta {
+    color: #555;
+    font-size: 13px;
+    overflow-wrap: anywhere;
+}
+
+.remote-worker-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #bbb;
+    flex: 0 0 auto;
+}
+
+.remote-worker-dot.online {
+    background: #2e9d4a;
+}
+
+.remote-worker-token {
+    display: grid;
+    gap: 8px;
+    padding: 12px;
+    border: 1px solid #e0c36b;
+    border-radius: 6px;
+    background: #fffbea;
+}
+
+.remote-worker-token code,
+.remote-worker-token pre {
+    overflow-x: auto;
+    white-space: pre;
+    font-size: 12px;
+}
