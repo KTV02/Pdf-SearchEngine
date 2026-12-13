@@ -1435,6 +1435,29 @@ def test_settings_changed_while_a_result_is_applied_stop_it(remote, tmp_path, mo
     assert found_titles(remote, "gemeinsam") == ["cloud.pdf", "local.pdf"]
 
 
+def test_settings_changed_and_back_while_a_result_is_applied_keep_cloud_documents(remote, tmp_path, monkeypatch):
+    """The live index is read with standalone settings, so it has no cloud documents to keep."""
+    module = remote.module
+    cloud_root = tmp_path / "cloud"
+    write_text_pdf(cloud_root / "cloud.pdf", "Wolke gemeinsam")
+    use = hybrid_index(remote, tmp_path, monkeypatch, cloud_root)
+    live_index = module.LiveIndex
+
+    def read_while_standalone(*args):
+        module.save_index_config("test_index", {"mode": "standalone"}, validate=False)
+        try:
+            return live_index(*args)
+        finally:
+            use(cloud_root)
+
+    monkeypatch.setattr(module, "LiveIndex", read_while_standalone)
+    _, client = remote.add_worker()
+    task = rebuild(remote, tmp_path, client)
+    # Without the cloud document, only the sync afterwards would bring it back.
+    assert (task["status"], task["result"]["document_count"]) == ("done", 2)
+    assert found_titles(remote, "gemeinsam") == ["cloud.pdf", "local.pdf"]
+
+
 def test_result_whose_ids_point_to_other_documents_is_refused(remote, tmp_path, monkeypatch):
     """Deleting one document would remove the other one."""
     from whoosh.fields import ID, Schema, TEXT

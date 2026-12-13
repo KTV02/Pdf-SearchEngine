@@ -3274,10 +3274,22 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
                 failed_downloads.append({"file": relative_path, "error": "Not downloaded, the connection failed before"})
                 continue
 
+            if (provider == GOOGLE_DRIVE_CLOUD_PROVIDER and os.path.exists(local_path)
+                    and indexed_item_id(manifest_entry)):
+                # The download replaces the file of the indexed document. Until the
+                # manifest says which file it is now, an edit or a deletion must not
+                # use the id of the previous one: save that before the file changes.
+                manifest_files[relative_path] = {"indexed_item_id": None, "index_pending": {
+                    "remote_item_id": None, "download_started_at": utc_now_iso()}}
+                save_provider_sync_manifest(root_path, manifest)
+                last_saved = time.monotonic()
             try:
                 download_remote_file(connection, remote_item, local_path)
             except (RuntimeError, requests.RequestException) as error:
                 logger.warning("Failed to download a cloud file: %s", error)
+                # The download did not replace the file (it is moved into place last).
+                if manifest_entry:
+                    manifest_files[relative_path] = manifest_entry
                 failing.pop(relative_path, None)
                 failing[relative_path] = None
                 failed_downloads.append({"file": relative_path, "error": str(error)})
@@ -10631,13 +10643,18 @@ def public_remote_job(job):
 
 
 class LiveIndex:
-    """The documents of an index as it is now. Raises if it cannot be read."""
+    """
+    The documents of an index as it is now. Raises if it cannot be read. `config`
+    decides which documents are cloud documents: pass the settings that the caller
+    checks again later, so a change in between cannot go unnoticed.
+    """
 
-    def __init__(self, index_name):
+    def __init__(self, index_name, config=None):
         index_path = os.path.join(INDEX_FOLDER, index_name)
         if not index.exists_in(index_path):
             raise RuntimeError("no index found")
-        config = read_index_config(index_name)
+        if config is None:
+            config = read_index_config(index_name)
         cloud_root = config["cloud"]["root_path"] if index_has_cloud_source(index_name, config) else None
         self.searcher = index.open_dir(index_path).searcher()
         try:
@@ -10664,9 +10681,9 @@ class LiveIndex:
         self.searcher.close()
 
 
-def open_live_index(index_name):
+def open_live_index(index_name, config=None):
     try:
-        return LiveIndex(index_name)
+        return LiveIndex(index_name, config)
     except Exception as error:
         logger.warning("The current index of '%s' cannot be read: %s", index_name, error)
         return None
@@ -10690,9 +10707,8 @@ def remote_rebuild_obstacle(index_name):
     return None
 
 
-def remote_rebuild_cloud_source(index_name):
+def remote_rebuild_cloud_source(config):
     """The settings that decide which documents of the live index are cloud documents."""
-    config = read_index_config(index_name)
     return config["mode"], config["cloud"]["root_path"]
 
 
@@ -11131,7 +11147,7 @@ def validate_remote_index(index_dir, summary, job, manifest):
     return ix
 
 
-def apply_remote_changes(ix, job, manifest, summary):
+def apply_remote_changes(ix, job, manifest, summary, config):
     """
     Complete the worker's index before it goes live:
 
@@ -11141,7 +11157,8 @@ def apply_remote_changes(ix, job, manifest, summary):
 
     A file that the server cannot read either keeps its document from the live
     index, so a rebuild never loses a document whose file still exists. Returns
-    (number of added files, number of removed files, failed files).
+    (number of added files, number of removed files, failed files). `config` are
+    the settings the result is checked against before it goes live.
     """
     index_name = job["index_name"]
     pdf_folder = os.path.join(PDF_FOLDER, index_name)
@@ -11152,10 +11169,10 @@ def apply_remote_changes(ix, job, manifest, summary):
                if entry["name"] not in current
                or manifest_entry_key(current[entry["name"]]) != manifest_entry_key(entry)]
 
-    live = open_live_index(index_name)
+    live = open_live_index(index_name, config)
     try:
         ensure_pdfs_available(current, live)
-        if live is None and index_has_cloud_source(index_name, read_index_config(index_name)):
+        if live is None and index_has_cloud_source(index_name, config):
             raise RuntimeError("The current index cannot be read, so its cloud documents cannot be kept. "
                                "Rebuild it on the server")
 
@@ -11259,7 +11276,10 @@ def apply_remote_rebuild(job, worker_name):
         obstacle = remote_rebuild_obstacle(index_name)
         if obstacle:
             raise ValueError(obstacle.rstrip("."))
-        cloud_source = remote_rebuild_cloud_source(index_name)
+        # One copy of the settings decides which documents are cloud documents; the
+        # same copy is compared with the settings right before the install.
+        config = read_index_config(index_name)
+        cloud_source = remote_rebuild_cloud_source(config)
         max_bytes = min(REMOTE_WORKER_MAX_UPLOAD_BYTES * 4,
                         max(0, shutil.disk_usage(staging).free - REMOTE_WORKER_MIN_FREE_BYTES))
         summary = extract_index_archive(os.path.join(staging, REMOTE_WORKER_RESULT_NAME),
@@ -11267,7 +11287,7 @@ def apply_remote_rebuild(job, worker_name):
         new_index_dir = os.path.join(staging, "result", REMOTE_WORKER_ARCHIVE_INDEX_DIR)
         manifest = remote_worker_store.load_manifest(job_id)
         ix = validate_remote_index(new_index_dir, summary, job, manifest)
-        added, removed, failed = apply_remote_changes(ix, job, manifest, summary)
+        added, removed, failed = apply_remote_changes(ix, job, manifest, summary, config)
         with ix.searcher() as searcher:
             document_count = searcher.doc_count()
         backup_path = os.path.join(REMOTE_WORKER_STAGING_FOLDER, "previous", index_name)
@@ -11276,7 +11296,7 @@ def apply_remote_rebuild(job, worker_name):
             obstacle = remote_rebuild_obstacle(index_name)
             if not obstacle and not remote_worker_store.has_worker(job["claimed_by"]):
                 obstacle = "The worker was removed."
-            if not obstacle and remote_rebuild_cloud_source(index_name) != cloud_source:
+            if not obstacle and remote_rebuild_cloud_source(read_index_config(index_name)) != cloud_source:
                 obstacle = "The cloud settings of the index were changed meanwhile."
             if obstacle:
                 raise ValueError(obstacle.rstrip("."))

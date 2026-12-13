@@ -4014,6 +4014,42 @@ def test_google_drive_interrupted_removal_does_not_hit_a_replacement(drive_index
     assert drive_index.sync()["removed_local_files"] == []
 
 
+def test_google_drive_sync_stopped_after_a_download_does_not_change_the_previous_file(
+        drive_index, backend_module, monkeypatch):
+    """The new file is on disk, but the manifest was not saved: it must not name the old one."""
+    drive_index.items = [drive_item("original")]
+    drive_index.sync()
+    drive_index.items = [drive_item("original"), drive_item("replacement", "2026-02-01")]
+    save = backend_module.save_provider_sync_manifest
+
+    def stop_after_the_download(root_path, manifest):
+        if drive_index.downloads:
+            raise OSError("disk full")
+        return save(root_path, manifest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backend_module, "save_provider_sync_manifest", stop_after_the_download)
+        with pytest.raises(OSError):
+            drive_index.sync()
+    assert drive_index.downloads == ["replacement"]
+    drive_index.broken = {"replacement"}
+    result = drive_index.sync()  # Indexes the file on disk, which is the replacement.
+    assert len(result["failed_downloads"]) == 1
+    drive_index.refuses_changes()
+    drive_index.broken = set()
+    drive_index.sync()
+    assert drive_index.delete() == [("DELETE", "/files/replacement")]
+
+
+def test_google_drive_failed_download_keeps_the_indexed_file(drive_index):
+    drive_index.items = [drive_item("pdf")]
+    drive_index.sync()
+    drive_index.items = [drive_item("pdf", "2026-02-01")]
+    drive_index.broken = {"pdf"}
+    assert len(drive_index.sync()["failed_downloads"]) == 1
+    assert drive_index.delete() == [("DELETE", "/files/pdf")]
+
+
 def test_google_drive_file_created_again_by_an_edit_is_the_document(drive_index):
     drive_index.items = [drive_item("old")]
     drive_index.sync()
