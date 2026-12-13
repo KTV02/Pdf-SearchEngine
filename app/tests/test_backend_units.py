@@ -4071,6 +4071,32 @@ def test_google_drive_download_after_an_interrupted_removal_does_not_change_the_
     assert drive_index.delete() == [("DELETE", "/files/replacement")]
 
 
+def test_google_drive_download_over_a_pending_file_does_not_promote_its_id(drive_index, backend_module, monkeypatch):
+    """A pending entry describes the file on disk only until the next download replaces it."""
+    drive_index.items = [drive_item("original")]
+    drive_index.sync()
+    drive_index.items = [drive_item("pending", "2026-02-01")]
+    drive_index.sync(unreadable=["a.pdf"])  # Downloaded, not indexed yet.
+    drive_index.items = [drive_item("pending", "2026-02-01"), drive_item("newest", "2026-03-01")]
+    save = backend_module.save_provider_sync_manifest
+
+    def stop_after_the_download(root_path, manifest):
+        if drive_index.downloads:
+            raise OSError("disk full")
+        return save(root_path, manifest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(backend_module, "save_provider_sync_manifest", stop_after_the_download)
+        with pytest.raises(OSError):
+            drive_index.sync()
+    assert drive_index.downloads == ["newest"]
+    drive_index.items = [drive_item("pending", "2026-02-01")]  # "newest" is gone for a while.
+    drive_index.sync()  # Reads "pending" again instead of indexing the file on disk as "pending".
+    assert drive_index.downloads == ["pending"]
+    drive_index.items.append(drive_item("newest", "2026-03-01"))
+    assert drive_index.delete() == [("DELETE", "/files/pending")]
+
+
 def test_google_drive_failed_download_keeps_the_indexed_file(drive_index):
     drive_index.items = [drive_item("pdf")]
     drive_index.sync()

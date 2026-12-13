@@ -3267,14 +3267,16 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
         # Google Drive edits and deletions use the id in the manifest. A download
         # may put another file where the indexed document came from (also if its
         # local copy is gone already), so until the manifest names the new file,
-        # the id is not certain: save that once before the downloads start. Entries
+        # neither the indexed id nor a pending file description may be trusted:
+        # save that once before the downloads start. Entries
         # whose file is not replaced in the end get their previous state back.
         previous_entries = {}
         if provider == GOOGLE_DRIVE_CLOUD_PROVIDER:
             for remote_item in remote_files:
                 relative_path = remote_item["relative_path"]
                 manifest_entry = manifest_files.get(relative_path) or {}
-                if indexed_item_id(manifest_entry) and needs_download(remote_item, manifest_entry):
+                # Also a pending entry: it describes the file that is on disk now.
+                if manifest_entry and needs_download(remote_item, manifest_entry):
                     previous_entries[relative_path] = manifest_entry
                     manifest_files[relative_path] = {"indexed_item_id": None, "index_pending": {
                         "remote_item_id": None, "download_started_at": utc_now_iso()}}
