@@ -3210,8 +3210,7 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
             if os.path.exists(local_path):
                 os.remove(local_path)
                 prune_empty_cloud_dirs(os.path.dirname(local_path), root_path)
-            # The entry stays until the document is no longer in the index, see
-            # `finish_provider_index_update`.
+            manifest_files.pop(relative_path, None)
             removed_local_files.append(relative_path)
 
         for remote_item in remote_files:
@@ -3274,14 +3273,11 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
 
 
 def finish_provider_index_update(provider_sync_result, failed_files):
-    """Downloaded files are in the index now, except the failed ones. Removed files are no longer in it."""
+    """Downloaded files are in the index now, except the failed ones."""
     root_path = (provider_sync_result or {}).get("local_root_path")
-    if not root_path or not (provider_sync_result.get("downloaded_files")
-                             or provider_sync_result.get("removed_local_files")):
+    if not root_path or not provider_sync_result.get("downloaded_files"):
         return
     manifest = load_provider_sync_manifest(root_path)
-    for relative_path in provider_sync_result.get("removed_local_files") or []:
-        manifest["files"].pop(relative_path, None)
     for relative_path in set(provider_sync_result["downloaded_files"]) - set(failed_files):
         entry = manifest["files"].get(relative_path)
         if isinstance(entry, dict) and entry.get("index_pending"):
