@@ -2684,19 +2684,7 @@ def download_google_drive_file(connection, remote_item, local_path):
     )
 
 
-def newest_file_key(modified_at, item_id):
-    """Order of cloud files with the same path; the id decides between equal times."""
-    return str(modified_at or ""), str(item_id or "")
-
-
-def find_google_drive_child_file(connection, parent_id, file_name, synced_item_id=None):
-    """
-    The file with this name in a folder, or None. Several items can have the same name.
-
-    For an indexed document, `synced_item_id` is the id of the file that it came
-    from. Only that file is the document, so this raises if the name now stands for
-    something else, instead of changing another file.
-    """
+def find_google_drive_child_file(connection, parent_id, file_name):
     file_name_query = google_drive_query_string(file_name)
     parent_id_query = google_drive_query_string(parent_id)
     matches = google_drive_list_files(
@@ -2704,18 +2692,13 @@ def find_google_drive_child_file(connection, parent_id, file_name, synced_item_i
         f"'{parent_id_query}' in parents and name = '{file_name_query}' and trashed = false",
         "id, name, mimeType, size, md5Checksum, modifiedTime, version",
     )
-    matches = [item for item in matches if item.get("mimeType") != GOOGLE_DRIVE_FOLDER_MIME_TYPE]
-    if synced_item_id:
-        synced = next((item for item in matches if item.get("id") == synced_item_id), None)
-        if matches and not synced:
-            raise RuntimeError(f"'{file_name}' was replaced in Google Drive. Sync the index, then try again")
-        return synced
-    files = [item for item in matches if item.get("name") == file_name] or matches
-    return max(files, key=lambda item: newest_file_key(item.get("modifiedTime"), item.get("id")), default=None)
+    for item in matches:
+        if item.get("name") == file_name:
+            return item
+    return matches[0] if matches else None
 
 
-def upload_google_drive_file_to_path(connection, remote_file_path, local_file_path,
-                                     content_type="application/octet-stream", synced_item_id=None):
+def upload_google_drive_file_to_path(connection, remote_file_path, local_file_path, content_type="application/octet-stream"):
     remote_file_path = normalize_virtual_path(remote_file_path)
     parent_path = normalize_virtual_path(str(PurePosixPath(remote_file_path).parent))
     if parent_path == ".":
@@ -2723,7 +2706,7 @@ def upload_google_drive_file_to_path(connection, remote_file_path, local_file_pa
     file_name = os.path.basename(remote_file_path)
     parent_item = ensure_google_drive_remote_folder_path(connection, parent_path)
     parent_id = parent_item.get("id") or "root"
-    existing_file = find_google_drive_child_file(connection, parent_id, file_name, synced_item_id)
+    existing_file = find_google_drive_child_file(connection, parent_id, file_name)
     file_size = os.path.getsize(local_file_path)
 
     metadata = {
@@ -2774,7 +2757,7 @@ def upload_google_drive_file_to_path(connection, remote_file_path, local_file_pa
     }
 
 
-def find_google_drive_file_by_path(connection, remote_file_path, synced_item_id=None):
+def find_google_drive_file_by_path(connection, remote_file_path):
     remote_file_path = normalize_virtual_path(remote_file_path)
     if not remote_file_path:
         return None
@@ -2784,13 +2767,12 @@ def find_google_drive_file_by_path(connection, remote_file_path, synced_item_id=
     parent_item = google_drive_folder_path(connection, parent_path, create=False)
     if not parent_item:
         return None
-    return find_google_drive_child_file(connection, parent_item.get("id") or "root",
-                                        os.path.basename(remote_file_path), synced_item_id)
+    return find_google_drive_child_file(connection, parent_item.get("id") or "root", os.path.basename(remote_file_path))
 
 
-def delete_google_drive_file_by_path(connection, remote_file_path, synced_item_id=None):
+def delete_google_drive_file_by_path(connection, remote_file_path):
     remote_file_path = normalize_virtual_path(remote_file_path)
-    remote_file = find_google_drive_file_by_path(connection, remote_file_path, synced_item_id)
+    remote_file = find_google_drive_file_by_path(connection, remote_file_path)
     if not remote_file:
         return {"remote_path": remote_file_path, "deleted": False}
     google_drive_request(
@@ -3110,8 +3092,6 @@ def load_provider_sync_manifest(root_path):
     `files` describes the files as they are in the index, by relative path. A file
     that is downloaded but not yet indexed has only `index_pending` with its
     description. Versions that do not know this field then download it again.
-    `indexed_item_id` next to it is the id of the remote file that the document in
-    the index came from, or None if that is not certain.
     `failing` lists the files whose last download failed, the latest attempt last.
     """
     path = provider_sync_manifest_path(root_path)
@@ -3156,29 +3136,6 @@ def save_provider_sync_manifest(root_path, manifest):
     return payload
 
 
-def indexed_item_id(manifest_entry):
-    """The id of the remote file that the indexed document came from, or None if that is not certain."""
-    pending = manifest_entry.get("index_pending")
-    if not pending:
-        return manifest_entry.get("remote_item_id")
-    # The document may come from the pending file already, if the last sync was interrupted.
-    indexed_id = manifest_entry.get("indexed_item_id")
-    return indexed_id if indexed_id == pending.get("remote_item_id") else None
-
-
-def google_drive_document_item_id(root_path, relative_path):
-    """
-    The id of the remote file that an edit or a deletion of this document may
-    change. Raises if it is not certain which file the document in the index came
-    from, for example while a new version is downloaded but not indexed.
-    """
-    item_id = indexed_item_id(load_provider_sync_manifest(root_path)["files"].get(relative_path) or {})
-    if not item_id:
-        raise RuntimeError(f"The index is not up to date with '{os.path.basename(relative_path)}' in Google Drive. "
-                           "Sync the index, then try again")
-    return item_id
-
-
 def prune_empty_cloud_dirs(start_path, root_path):
     root_real = os.path.realpath(root_path)
     current = os.path.realpath(start_path)
@@ -3221,11 +3178,9 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
     os.makedirs(root_path, exist_ok=True)
 
     remote_files = list_remote_files(connection, remote_root_path)
-    # Google Drive allows several files with the same name in a folder: take the newest.
     remote_by_relative_path = {
         item["relative_path"]: item
-        for item in sorted(remote_files, key=lambda item: newest_file_key(
-            item.get("last_modified_at"), item.get("remote_item_id")))
+        for item in remote_files
     }
     manifest = load_provider_sync_manifest(root_path)
     manifest_files = manifest["files"]
@@ -3259,52 +3214,25 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
             # `finish_provider_index_update`.
             removed_local_files.append(relative_path)
 
-        def needs_download(remote_item, manifest_entry):
-            pending_entry = manifest_entry.get("index_pending")
-            return (not os.path.exists(cloud_local_document_path(root_path, remote_item["relative_path"]))
-                    or cloud_remote_item_changed(remote_item, pending_entry or manifest_entry))
-
-        # Google Drive edits and deletions use the id in the manifest. A download
-        # may put another file where the indexed document came from (also if its
-        # local copy is gone already), so until the manifest names the new file,
-        # neither the indexed id nor a pending file description may be trusted:
-        # save that once before the downloads start. Entries
-        # whose file is not replaced in the end get their previous state back.
-        previous_entries = {}
-        if provider == GOOGLE_DRIVE_CLOUD_PROVIDER:
-            for remote_item in remote_files:
-                relative_path = remote_item["relative_path"]
-                manifest_entry = manifest_files.get(relative_path) or {}
-                # Also a pending entry: it describes the file that is on disk now.
-                if manifest_entry and needs_download(remote_item, manifest_entry):
-                    previous_entries[relative_path] = manifest_entry
-                    manifest_files[relative_path] = {"indexed_item_id": None, "index_pending": {
-                        "remote_item_id": None, "download_started_at": utc_now_iso()}}
-            if previous_entries:
-                save_provider_sync_manifest(root_path, manifest)
-                last_saved = time.monotonic()
-
         for remote_item in remote_files:
             relative_path = remote_item["relative_path"]
             local_path = cloud_local_document_path(root_path, relative_path)
-            manifest_entry = previous_entries.get(relative_path) or manifest_files.get(relative_path) or {}
+            manifest_entry = manifest_files.get(relative_path) or {}
             pending_entry = manifest_entry.get("index_pending")
-            if not needs_download(remote_item, manifest_entry):
+            if (
+                os.path.exists(local_path)
+                and not cloud_remote_item_changed(remote_item, pending_entry or manifest_entry)
+            ):
                 (downloaded_files if pending_entry else unchanged_files).append(relative_path)
                 continue
             if connection_error:
                 failed_downloads.append({"file": relative_path, "error": "Not downloaded, the connection failed before"})
-                if relative_path in previous_entries:
-                    manifest_files[relative_path] = previous_entries[relative_path]
                 continue
 
             try:
                 download_remote_file(connection, remote_item, local_path)
             except (RuntimeError, requests.RequestException) as error:
                 logger.warning("Failed to download a cloud file: %s", error)
-                # The download did not replace the file (it is moved into place last).
-                if relative_path in previous_entries:
-                    manifest_files[relative_path] = previous_entries[relative_path]
                 failing.pop(relative_path, None)
                 failing[relative_path] = None
                 failed_downloads.append({"file": relative_path, "error": str(error)})
@@ -3316,7 +3244,7 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
                 continue
             consecutive_failures = 0
             failing.pop(relative_path, None)
-            manifest_files[relative_path] = {"indexed_item_id": indexed_item_id(manifest_entry), "index_pending": {
+            manifest_files[relative_path] = {"index_pending": {
                 "remote_item_id": remote_item.get("remote_item_id"),
                 "remote_path": remote_item.get("remote_path"),
                 "etag": remote_item.get("etag"),
@@ -3392,23 +3320,21 @@ def sync_cloud_provider_to_local(index_name, config):
     return None
 
 
-def upload_provider_file_to_path(provider, connection, remote_file_path, local_path,
-                                 content_type="application/octet-stream", synced_item_id=None):
+def upload_provider_file_to_path(provider, connection, remote_file_path, local_path, content_type="application/octet-stream"):
     if provider == ONEDRIVE_CLOUD_PROVIDER:
         return upload_onedrive_file_to_path(connection, remote_file_path, local_path, content_type=content_type)
     if provider == GOOGLE_DRIVE_CLOUD_PROVIDER:
-        return upload_google_drive_file_to_path(connection, remote_file_path, local_path, content_type=content_type,
-                                                synced_item_id=synced_item_id)
+        return upload_google_drive_file_to_path(connection, remote_file_path, local_path, content_type=content_type)
     if provider == DROPBOX_CLOUD_PROVIDER:
         return upload_dropbox_file_to_path(connection, remote_file_path, local_path, content_type=content_type)
     return None
 
 
-def delete_provider_file_by_path(provider, connection, remote_file_path, synced_item_id=None):
+def delete_provider_file_by_path(provider, connection, remote_file_path):
     if provider == ONEDRIVE_CLOUD_PROVIDER:
         return delete_onedrive_file_by_path(connection, remote_file_path)
     if provider == GOOGLE_DRIVE_CLOUD_PROVIDER:
-        return delete_google_drive_file_by_path(connection, remote_file_path, synced_item_id)
+        return delete_google_drive_file_by_path(connection, remote_file_path)
     if provider == DROPBOX_CLOUD_PROVIDER:
         return delete_dropbox_file_by_path(connection, remote_file_path)
     return None
@@ -3437,23 +3363,7 @@ def sync_cloud_provider_document_update(index_name, metadata, local_path):
     if not remote_file_path:
         raise ValueError("Cloud document has no remote path")
     connection = get_connected_provider_connection(provider, cloud.get("connection_id"))
-    if provider != GOOGLE_DRIVE_CLOUD_PROVIDER:
-        return upload_provider_file_to_path(provider, connection, remote_file_path, local_path,
-                                            content_type="application/pdf")
-
-    # In Google Drive, a path does not identify a file.
-    root_path = provider_documents_root(index_name, cloud, connection)
-    relative_path = metadata.get("cloud_relative_path")
-    item_id = google_drive_document_item_id(root_path, relative_path)
-    result = upload_provider_file_to_path(provider, connection, remote_file_path, local_path,
-                                          content_type="application/pdf", synced_item_id=item_id)
-    if result.get("remote_item_id") not in (None, item_id):
-        # The file was gone and has been created again. Without a description of its
-        # version, the next sync downloads it.
-        manifest = load_provider_sync_manifest(root_path)
-        manifest["files"][relative_path] = {"remote_item_id": result["remote_item_id"]}
-        save_provider_sync_manifest(root_path, manifest)
-    return result
+    return upload_provider_file_to_path(provider, connection, remote_file_path, local_path, content_type="application/pdf")
 
 
 def delete_cloud_provider_document(index_name, metadata):
@@ -3469,11 +3379,7 @@ def delete_cloud_provider_document(index_name, metadata):
     if not remote_file_path:
         return None
     connection = get_connected_provider_connection(provider, cloud.get("connection_id"))
-    if provider != GOOGLE_DRIVE_CLOUD_PROVIDER:
-        return delete_provider_file_by_path(provider, connection, remote_file_path)
-    item_id = google_drive_document_item_id(provider_documents_root(index_name, cloud, connection),
-                                            metadata.get("cloud_relative_path"))
-    return delete_provider_file_by_path(provider, connection, remote_file_path, item_id)
+    return delete_provider_file_by_path(provider, connection, remote_file_path)
 
 
 def sync_low_data_preview_to_provider(index_name, config, cache_path):
