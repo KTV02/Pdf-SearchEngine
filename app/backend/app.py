@@ -2736,10 +2736,12 @@ def find_google_drive_document_file(connection, parent_id, file_name, document):
 
 
 def upload_google_drive_file_to_path(connection, remote_file_path, local_file_path,
-                                     content_type="application/octet-stream", document=None, item_id=None):
+                                     content_type="application/octet-stream", document=None, item_id=None,
+                                     expected_checksum=None):
     """
     `document`: the stored fields of the indexed document whose file this replaces,
-    see `find_google_drive_document_file`. `item_id`: the file to replace, if known.
+    see `find_google_drive_document_file`. `item_id`: the file to replace, if known;
+    with `expected_checksum`, only while it still has that content.
     """
     remote_file_path = normalize_virtual_path(remote_file_path)
     parent_path = normalize_virtual_path(str(PurePosixPath(remote_file_path).parent))
@@ -2749,6 +2751,13 @@ def upload_google_drive_file_to_path(connection, remote_file_path, local_file_pa
     parent_item = ensure_google_drive_remote_folder_path(connection, parent_path)
     parent_id = parent_item.get("id") or "root"
     if item_id:
+        if expected_checksum:
+            current = google_drive_request(
+                connection, "GET", f"/files/{quote(str(item_id), safe='')}",
+                params={"fields": "id,md5Checksum", "supportsAllDrives": "true"},
+            ).json()
+            if current.get("md5Checksum") != expected_checksum:
+                raise RuntimeError(f"'{file_name}' was changed in Google Drive meanwhile, so it is not replaced")
         existing_file = {"id": item_id}
     elif document is not None:
         existing_file = find_google_drive_document_file(connection, parent_id, file_name, document)
@@ -3371,12 +3380,13 @@ def sync_cloud_provider_to_local(index_name, config):
 
 
 def upload_provider_file_to_path(provider, connection, remote_file_path, local_path, content_type="application/octet-stream",
-                                 document=None, item_id=None):
+                                 document=None, item_id=None, expected_checksum=None):
     if provider == ONEDRIVE_CLOUD_PROVIDER:
         return upload_onedrive_file_to_path(connection, remote_file_path, local_path, content_type=content_type)
     if provider == GOOGLE_DRIVE_CLOUD_PROVIDER:
         return upload_google_drive_file_to_path(connection, remote_file_path, local_path, content_type=content_type,
-                                                document=document, item_id=item_id)
+                                                document=document, item_id=item_id,
+                                                expected_checksum=expected_checksum)
     if provider == DROPBOX_CLOUD_PROVIDER:
         return upload_dropbox_file_to_path(connection, remote_file_path, local_path, content_type=content_type)
     return None
@@ -3402,11 +3412,13 @@ def ensure_provider_remote_folder_path(provider, connection, remote_folder_path)
     raise ValueError("Unsupported cloud provider")
 
 
-def sync_cloud_provider_document_update(index_name, metadata, local_path, document=None, item_id=None):
+def sync_cloud_provider_document_update(index_name, metadata, local_path, document=None, item_id=None,
+                                        expected_checksum=None):
     """
     Upload the changed file of a cloud document. `document` are its stored fields in
     the index (Google Drive needs them to tell the right file), `item_id` the file to
-    replace if it is known already.
+    replace if it is known already, and `expected_checksum` its content: if it has
+    changed since, it is not replaced.
     """
     if not metadata or metadata.get("source") != "cloud":
         return None
@@ -3421,7 +3433,8 @@ def sync_cloud_provider_document_update(index_name, metadata, local_path, docume
         raise ValueError("Cloud document has no remote path")
     connection = get_connected_provider_connection(provider, cloud.get("connection_id"))
     return upload_provider_file_to_path(provider, connection, remote_file_path, local_path, content_type="application/pdf",
-                                        document=document or {}, item_id=item_id)
+                                        document=document or {}, item_id=item_id,
+                                        expected_checksum=expected_checksum)
 
 
 def delete_cloud_provider_document(index_name, metadata, document=None):
@@ -6447,29 +6460,43 @@ def process_append_document(index_name, doc_id, append_file_path, append_filenam
         append_pdf_path, generated_paths = prepare_pdf_for_merge(append_file_path)
         cleanup_paths.extend(generated_paths)
 
-        merged_path = os.path.join(TMP_FOLDER, f"{uuid.uuid4().hex}_merged.pdf")
-        cleanup_paths.append(merged_path)
-        merge_pdf_files([target_path, append_pdf_path], merged_path)
-
-        final_merged_path = os.path.join(TMP_FOLDER, f"{uuid.uuid4().hex}_{os.path.basename(target_path)}")
-        cleanup_paths.append(final_merged_path)
-        compress_pdf(merged_path, final_merged_path)
-
-        replacement_document = build_index_document(
-            final_merged_path,
-            target_title,
-            indexed_path=target_path,
-            document_id=doc_id if target_metadata.get("source") == "cloud" else None,
-        )
-        if target_metadata.get("source") == "cloud":
-            replacement_document[CLOUD_FILE_CHECKSUM_FIELD] = calculate_file_md5(final_merged_path)
-
-        with ix.searcher() as searcher:
-            duplicate_doc = searcher.document(id=replacement_document["id"])
-            if duplicate_doc and duplicate_doc.get("id") != doc_id:
-                raise DuplicateDocumentError("Merged document duplicates another indexed document")
-
+        # The pages come from the backup: the file in the folder may change meanwhile.
         backup_path = create_append_backup(target_path, index_name)
+        try:
+            indexed_checksum = target_doc.get(CLOUD_FILE_CHECKSUM_FIELD)
+            if indexed_checksum and calculate_file_md5(backup_path) != indexed_checksum:
+                # A sync downloaded another version (or another file of the same name)
+                # and has not indexed it yet.
+                raise ValueError(f"The local copy of {target_title} is not the indexed version. "
+                                 "Sync the index, then try again")
+
+            merged_path = os.path.join(TMP_FOLDER, f"{uuid.uuid4().hex}_merged.pdf")
+            cleanup_paths.append(merged_path)
+            merge_pdf_files([backup_path, append_pdf_path], merged_path)
+
+            final_merged_path = os.path.join(TMP_FOLDER, f"{uuid.uuid4().hex}_{os.path.basename(target_path)}")
+            cleanup_paths.append(final_merged_path)
+            compress_pdf(merged_path, final_merged_path)
+
+            replacement_document = build_index_document(
+                final_merged_path,
+                target_title,
+                indexed_path=target_path,
+                document_id=doc_id if target_metadata.get("source") == "cloud" else None,
+            )
+            if target_metadata.get("source") == "cloud":
+                replacement_document[CLOUD_FILE_CHECKSUM_FIELD] = calculate_file_md5(final_merged_path)
+
+            with ix.searcher() as searcher:
+                duplicate_doc = searcher.document(id=replacement_document["id"])
+                if duplicate_doc and duplicate_doc.get("id") != doc_id:
+                    raise DuplicateDocumentError("Merged document duplicates another indexed document")
+        except Exception:
+            # Nothing has changed yet, so there is nothing to keep.
+            os.remove(backup_path)
+            backup_path = None
+            raise
+
         writer = None
         uploaded = None
         try:
@@ -6488,12 +6515,15 @@ def process_append_document(index_name, doc_id, append_file_path, append_filenam
             if backup_path and os.path.exists(backup_path):
                 shutil.copy2(backup_path, target_path)
                 try:
-                    # The file that was replaced above. If the upload did not get that far,
-                    # the cloud file still has the indexed content.
-                    sync_cloud_provider_document_update(index_name, target_metadata, target_path, target_doc,
-                                                        item_id=(uploaded or {}).get("remote_item_id"))
+                    # The file that was replaced above, unless it changed again since. If the
+                    # upload did not get that far, the cloud file still has the indexed content.
+                    sync_cloud_provider_document_update(
+                        index_name, target_metadata, target_path, target_doc,
+                        item_id=(uploaded or {}).get("remote_item_id"),
+                        expected_checksum=replacement_document.get(CLOUD_FILE_CHECKSUM_FIELD))
                 except Exception:
-                    logger.warning("Failed to restore cloud document after append failure", exc_info=True)
+                    logger.warning("Failed to restore the cloud file after the append failed; the previous "
+                                   "version is kept in %s", backup_path, exc_info=True)
             raise
 
         remove_document_metadata(index_name, doc_id)
