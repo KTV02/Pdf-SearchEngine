@@ -3858,6 +3858,7 @@ def drive_index(backend_module, monkeypatch, tmp_path):
     """A Google Drive index with one folder; the test controls its items."""
     class Drive:
         items, downloads, changes = [], [], []
+        lose_responses = 0  # Uploads whose answer gets lost after Google Drive saved the file.
 
         def sync(self):
             self.downloads.clear()
@@ -3926,6 +3927,9 @@ def drive_index(backend_module, monkeypatch, tmp_path):
         for item in drive.items:
             if method == "PATCH" and endpoint == f"/files/{item['id']}":
                 item.update(content=content, md5Checksum=hashlib.md5(content).hexdigest())
+        if drive.lose_responses:
+            drive.lose_responses -= 1
+            raise module.requests.ConnectionError("connection reset")
         return Answer()
 
     def download(_connection, item, path):
@@ -4081,7 +4085,9 @@ def test_google_drive_failed_append_restores_only_an_unchanged_upload(drive_inde
         return for_schema(ix, document)
 
     monkeypatch.setattr(module, "index_document_for_schema", commit_fails)
-    assert append_to_drive_document(drive_index, module, tmp_path, monkeypatch, "append")["status"] == "failed"
+    task = append_to_drive_document(drive_index, module, tmp_path, monkeypatch, "append")
+    assert task["status"] == "failed"
+    assert ("previous version is kept in" in task["message"]) == changed_meanwhile
     if changed_meanwhile:
         assert drive_index.changes == [("PATCH", "/files/pdf")]
         assert drive_index.items[0]["md5Checksum"] == "other"
@@ -4089,6 +4095,25 @@ def test_google_drive_failed_append_restores_only_an_unchanged_upload(drive_inde
         assert drive_index.changes == [("PATCH", "/files/pdf"), ("PATCH", "/files/pdf")]
         assert drive_index.items[0]["md5Checksum"] == original
     assert drive_index.indexed_text() == "first"
+
+
+@pytest.mark.parametrize("twins", [False, True])
+def test_google_drive_append_with_a_lost_upload_answer_restores_the_uploaded_file(
+        drive_index, backend_module, tmp_path, monkeypatch, twins):
+    """Without the answer the upload's file id is unknown: the rollback must not look the file up again."""
+    module = backend_module
+    drive_index.items = [drive_item("one", "2026-01-01", text="same")]
+    if twins:
+        drive_index.items.append(drive_item("two", "2026-02-01", text="same"))
+    drive_index.sync()
+    original = drive_index.items[0]["md5Checksum"]
+    target = drive_index.items[-1]["id"]
+    drive_index.lose_responses = 1
+    task = append_to_drive_document(drive_index, module, tmp_path, monkeypatch, "append")
+    assert task["status"] == "failed"
+    assert drive_index.changes == [("PATCH", f"/files/{target}")] * 2
+    assert {item["md5Checksum"] for item in drive_index.items} == {original}
+    assert drive_index.indexed_text() == "same"
 
 
 def test_google_drive_delete_task_deletes_the_indexed_file_or_nothing(drive_index, backend_module):
