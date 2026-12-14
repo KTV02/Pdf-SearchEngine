@@ -3832,6 +3832,327 @@ def test_sync_released_by_the_coordinator_still_continues_after_a_restart(mirror
                      ("task_finished", [])]
 
 
+_DRIVE_PDFS = {}
+
+
+def drive_pdf(text):
+    """The bytes of a small PDF with this text, the same for each call."""
+    if text not in _DRIVE_PDFS:
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "file.pdf"
+            write_text_pdf(path, text)
+            _DRIVE_PDFS[text] = path.read_bytes()
+    return _DRIVE_PDFS[text]
+
+
+def drive_item(item_id, modified="2026-01-01", text=None, mime_type="application/pdf"):
+    import hashlib
+    content = drive_pdf(text or item_id)
+    return {"id": item_id, "name": "a.pdf", "mimeType": mime_type, "modifiedTime": modified,
+            "md5Checksum": hashlib.md5(content).hexdigest(), "size": str(len(content)), "text": text or item_id}
+
+
+@pytest.fixture
+def drive_index(backend_module, monkeypatch, tmp_path):
+    """A Google Drive index with one folder; the test controls its items."""
+    class Drive:
+        items, downloads, changes = [], [], []
+        lose_responses = 0  # Uploads whose answer gets lost after Google Drive saved the file.
+
+        def sync(self):
+            self.downloads.clear()
+            task = f"sync-{len(self.changes)}-{len(self.downloads)}-{id(self.items)}"
+            module.run_cloud_sync_task("test_index", task, "test")
+
+        def indexed(self):
+            """The stored fields of the cloud document and its metadata."""
+            ix, _ = module.create_or_open_index("test_index", check_access=False)
+            with ix.searcher() as searcher:
+                documents = [dict(fields) for fields in searcher.all_stored_fields()]
+            assert len(documents) == 1, documents
+            return documents[0], module.get_document_metadata_entry("test_index", documents[0]["id"])
+
+        def indexed_text(self):
+            return self.indexed()[0]["content"].split()[0]
+
+        def delete(self):
+            self.changes.clear()
+            document, metadata = self.indexed()
+            module.delete_cloud_provider_document("test_index", metadata, document)
+            return self.changes
+
+        def edit(self, **kwargs):
+            self.changes.clear()
+            document, metadata = self.indexed()
+            module.sync_cloud_provider_document_update("test_index", metadata, __file__, document, **kwargs)
+            return self.changes
+
+        def refuses_changes(self, message):
+            for change in (self.edit, self.delete):
+                with pytest.raises(RuntimeError, match=message):
+                    change()
+                assert self.changes == []
+
+    module, drive = backend_module, Drive()
+    (tmp_path / "drive").mkdir()
+
+    class Answer:
+        headers = {"Location": "https://upload"}
+        status_code, content = 200, b"x"
+
+        def json(self):
+            method, endpoint = drive.changes[-1]
+            return {"id": "new" if method == "POST" else endpoint.split("/files/")[1].split("?")[0]}
+
+    class Metadata:
+        def __init__(self, item_id):
+            self.item = next((item for item in drive.items if item["id"] == item_id), {})
+
+        def json(self):
+            return {"id": self.item.get("id"), "md5Checksum": self.item.get("md5Checksum")}
+
+    def request(_connection, method, endpoint, **_kwargs):
+        endpoint = endpoint.replace(module.GOOGLE_DRIVE_UPLOAD_BASE_URL, "").split("?")[0]
+        if method == "GET":
+            return Metadata(endpoint.split("/files/")[1])
+        drive.changes.append((method, endpoint))
+        return Answer()
+
+    def upload(_url, data, **_kwargs):
+        """The PATCHed file gets the uploaded content."""
+        import hashlib
+        content = data.read()
+        method, endpoint = drive.changes[-1]
+        for item in drive.items:
+            if method == "PATCH" and endpoint == f"/files/{item['id']}":
+                item.update(content=content, md5Checksum=hashlib.md5(content).hexdigest())
+        if drive.lose_responses:
+            drive.lose_responses -= 1
+            raise module.requests.ConnectionError("connection reset")
+        return Answer()
+
+    def download(_connection, item, path):
+        drive.downloads.append(item["remote_item_id"])
+        entry = next(entry for entry in drive.items if entry["id"] == item["remote_item_id"])
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_bytes(entry.get("content") or drive_pdf(entry["text"]))
+
+    def children(_connection, query, _fields):
+        return [] if "'root' in parents" not in query else [dict(item) for item in drive.items]
+
+    monkeypatch.setattr(module, "google_drive_list_files", children)
+    monkeypatch.setattr(module, "google_drive_folder_path", lambda *_args, **_kwargs: {"id": "root"})
+    monkeypatch.setattr(module, "google_drive_request", request)
+    monkeypatch.setattr(module, "get_google_drive_provider_config", lambda *_args: {"request_timeout_seconds": 1})
+    monkeypatch.setattr(module.requests, "put", upload)
+    monkeypatch.setattr(module, "download_google_drive_file", download)
+    monkeypatch.setattr(module, "get_connected_provider_connection", lambda *_args: {"id": "connection"})
+    monkeypatch.setattr(module, "validate_index_config_for_save", lambda _config: None)
+    module.save_index_config("test_index", {"mode": "cloud", "cloud": {
+        "provider": "google_drive", "connection_id": "connection", "remote_path": "Tracked",
+        "root_path": str(tmp_path / "drive"), "sync_enabled": False}}, validate=False)
+    return drive
+
+
+@pytest.mark.parametrize("order", ["older first", "newer first"])
+def test_google_drive_changes_the_file_whose_content_is_indexed(drive_index, order):
+    """Several files with the same name: an edit or a deletion must not hit another one."""
+    items = [drive_item("older", "2026-01-01"), drive_item("newer", "2026-02-01")]
+    drive_index.items = items if order == "older first" else items[::-1]
+    drive_index.sync()
+    indexed = drive_index.indexed_text()
+    assert indexed in {"older", "newer"}
+    assert drive_index.delete() == [("DELETE", f"/files/{indexed}")]
+    assert drive_index.edit() == [("PATCH", f"/files/{indexed}")]
+
+
+def test_google_drive_changes_nothing_after_the_file_changed_in_drive(drive_index):
+    drive_index.items = [drive_item("pdf", text="first")]
+    drive_index.sync()
+    drive_index.items = [drive_item("pdf", "2026-02-01", text="second")]
+    drive_index.refuses_changes("changed in Google Drive")
+    drive_index.sync()
+    assert drive_index.indexed_text() == "second"
+    assert drive_index.delete() == [("DELETE", "/files/pdf")]
+
+
+def test_google_drive_changes_nothing_if_another_file_took_the_name(drive_index):
+    drive_index.items = [drive_item("old")]
+    drive_index.sync()
+    drive_index.items = [drive_item("replacement")]
+    drive_index.refuses_changes("changed in Google Drive")
+
+
+def test_google_drive_same_content_twice_is_the_document_either_way(drive_index):
+    drive_index.items = [drive_item("one", "2026-01-01", text="same"), drive_item("two", "2026-02-01", text="same")]
+    drive_index.sync()
+    assert drive_index.delete() == [("DELETE", "/files/two")]
+
+
+def test_google_drive_file_that_is_gone_is_created_again_by_an_edit(drive_index):
+    drive_index.items = [drive_item("old")]
+    drive_index.sync()
+    drive_index.items = []
+    assert drive_index.edit() == [("POST", "/files")]
+    assert drive_index.delete() == []
+
+
+def test_google_drive_never_changes_a_folder_with_the_name_of_a_pdf(drive_index):
+    drive_index.items = [drive_item("pdf")]
+    drive_index.sync()
+    drive_index.items = [drive_item("pdf"), drive_item("folder", "2026-02-01", mime_type="application/vnd.google-apps.folder")]
+    assert drive_index.delete() == [("DELETE", "/files/pdf")]
+
+
+def test_google_drive_document_without_checksum_needs_a_unique_name(drive_index, backend_module):
+    """Cloud documents indexed by older versions have no checksum."""
+    module = backend_module
+    drive_index.items = [drive_item("only")]
+    drive_index.sync()
+    document, _ = drive_index.indexed()
+    ix, _ = module.create_or_open_index("test_index", check_access=False)
+    writer = ix.writer()
+    document.pop(module.CLOUD_FILE_CHECKSUM_FIELD)
+    writer.update_document(**document)
+    writer.commit()
+    drive_index.items = [drive_item("only")]
+    assert drive_index.delete() == [("DELETE", "/files/only")]
+    drive_index.items = [drive_item("only"), drive_item("other", "2026-02-01")]
+    drive_index.refuses_changes("Several files")
+    # A rebuild on the server indexes the cloud files again, with their checksums.
+    module.perform_maintenance_task("test_index", "rebuild", "rebuild-task")
+    assert module.task_status["rebuild-task"]["status"] == "done"
+    assert drive_index.indexed()[0][module.CLOUD_FILE_CHECKSUM_FIELD]
+    assert drive_index.delete() == [("DELETE", f"/files/{drive_index.indexed_text()}")]
+
+
+def append_to_drive_document(drive_index, module, tmp_path, monkeypatch, task_id):
+    """Ghostscript is not in the test image: the PDFs are merged without compression."""
+    import shutil
+    monkeypatch.setattr(module, "prepare_pdf_for_merge", lambda path, **_kwargs: (path, []))
+    monkeypatch.setattr(module, "compress_pdf", lambda source, target, **_kwargs: shutil.copyfile(source, target))
+    document, _ = drive_index.indexed()
+    extra = tmp_path / f"{task_id}.pdf"
+    write_text_pdf(extra, "appended")
+    drive_index.changes.clear()
+    module.process_append_document("test_index", document["id"], str(extra), "extra.pdf", task_id, skip_av=True)
+    return module.task_status[task_id]
+
+
+def test_google_drive_append_changes_the_indexed_file(drive_index, backend_module, tmp_path, monkeypatch):
+    drive_index.items = [drive_item("older", "2026-01-01"), drive_item("newer", "2026-02-01")]
+    drive_index.sync()
+    indexed = drive_index.indexed_text()
+    assert append_to_drive_document(drive_index, backend_module, tmp_path, monkeypatch, "append")["status"] == "done"
+    assert drive_index.changes == [("PATCH", f"/files/{indexed}")]
+    document, _ = drive_index.indexed()
+    item = next(item for item in drive_index.items if item["id"] == indexed)
+    assert document[backend_module.CLOUD_FILE_CHECKSUM_FIELD] == item["md5Checksum"]
+    assert "appended" in document["content"]
+
+
+def test_google_drive_append_after_an_interrupted_sync_changes_nothing(drive_index, backend_module, tmp_path,
+                                                                      monkeypatch):
+    """The local copy is another file of the same name that is not indexed yet."""
+    module = backend_module
+    drive_index.items = [drive_item("indexed", "2026-01-01")]
+    drive_index.sync()
+    drive_index.items = [drive_item("indexed", "2026-01-01"), drive_item("other", "2026-02-01")]
+    drive_index.downloads.clear()
+    module.sync_google_drive_connection_folder("test_index", module.load_index_config("test_index"))
+    assert drive_index.downloads == ["other"]
+    task = append_to_drive_document(drive_index, module, tmp_path, monkeypatch, "append")
+    assert (task["status"], "not the indexed version" in task["message"]) == ("failed", True)
+    assert drive_index.changes == []
+    assert drive_index.indexed_text() == "indexed"
+
+
+@pytest.mark.parametrize("changed_meanwhile", [False, True])
+def test_google_drive_failed_append_restores_only_an_unchanged_upload(drive_index, backend_module, tmp_path,
+                                                                     monkeypatch, changed_meanwhile):
+    module = backend_module
+    drive_index.items = [drive_item("pdf", text="first")]
+    drive_index.sync()
+    original = drive_index.items[0]["md5Checksum"]
+    for_schema = module.index_document_for_schema
+
+    def commit_fails(ix, document):
+        if "appended" in document.get("content", ""):
+            if changed_meanwhile:  # Someone saved another version in Google Drive.
+                drive_index.items[0].update(content=drive_pdf("by someone else"), md5Checksum="other")
+            raise OSError("disk full")
+        return for_schema(ix, document)
+
+    monkeypatch.setattr(module, "index_document_for_schema", commit_fails)
+    task = append_to_drive_document(drive_index, module, tmp_path, monkeypatch, "append")
+    assert task["status"] == "failed"
+    assert ("previous version is kept in" in task["message"]) == changed_meanwhile
+    if changed_meanwhile:
+        assert drive_index.changes == [("PATCH", "/files/pdf")]
+        assert drive_index.items[0]["md5Checksum"] == "other"
+    else:
+        assert drive_index.changes == [("PATCH", "/files/pdf"), ("PATCH", "/files/pdf")]
+        assert drive_index.items[0]["md5Checksum"] == original
+    assert drive_index.indexed_text() == "first"
+
+
+@pytest.mark.parametrize("twins", [False, True])
+def test_google_drive_append_with_a_lost_upload_answer_restores_the_uploaded_file(
+        drive_index, backend_module, tmp_path, monkeypatch, twins):
+    """Without the answer the upload's file id is unknown: the rollback must not look the file up again."""
+    module = backend_module
+    drive_index.items = [drive_item("one", "2026-01-01", text="same")]
+    if twins:
+        drive_index.items.append(drive_item("two", "2026-02-01", text="same"))
+    drive_index.sync()
+    original = drive_index.items[0]["md5Checksum"]
+    target = drive_index.items[-1]["id"]
+    drive_index.lose_responses = 1
+    task = append_to_drive_document(drive_index, module, tmp_path, monkeypatch, "append")
+    assert task["status"] == "failed"
+    assert drive_index.changes == [("PATCH", f"/files/{target}")] * 2
+    assert {item["md5Checksum"] for item in drive_index.items} == {original}
+    assert drive_index.indexed_text() == "same"
+
+
+def test_google_drive_delete_task_deletes_the_indexed_file_or_nothing(drive_index, backend_module):
+    module = backend_module
+    drive_index.items = [drive_item("older", "2026-01-01"), drive_item("newer", "2026-02-01")]
+    drive_index.sync()
+    indexed = drive_index.indexed_text()
+    document, _ = drive_index.indexed()
+    drive_index.items = [drive_item("older", "2026-01-01", text="edited"), drive_item("newer", "2026-02-01",
+                                                                                     text="edited too")]
+    drive_index.changes.clear()
+    module.process_delete_document("test_index", document["id"], "delete-refused")
+    assert module.task_status["delete-refused"]["status"] == "failed"
+    assert drive_index.changes == []
+    assert drive_index.indexed_text() == indexed
+    drive_index.items = [drive_item("older", "2026-01-01"), drive_item("newer", "2026-02-01")]
+    module.process_delete_document("test_index", document["id"], "delete-done")
+    assert module.task_status["delete-done"]["status"] == "done"
+    assert drive_index.changes == [("DELETE", f"/files/{indexed}")]
+
+
+def test_cloud_document_keeps_its_checksum_in_an_index_of_an_older_version(backend_module, tmp_path):
+    from whoosh import index as whoosh_index
+    from whoosh.fields import ID, TEXT, Schema
+    module = backend_module
+    folder = tmp_path / "old_index"
+    folder.mkdir()
+    whoosh_index.create_in(str(folder), Schema(id=ID(stored=True, unique=True), title=TEXT(stored=True),
+                                               path=TEXT(stored=True), content=TEXT(stored=True),
+                                               years=TEXT(stored=True)))
+    ix = module.open_index(str(folder))
+    writer = ix.writer()
+    writer.add_document(id="cloud-1", title="a.pdf", path="/a.pdf", content="x", years="", file_md5="abc")
+    writer.commit()
+    module.open_index(str(folder)).writer().commit(optimize=True)
+    with module.open_index(str(folder)).searcher() as searcher:
+        assert searcher.document(id="cloud-1")["file_md5"] == "abc"
+
+
 def test_renamed_pdf_gets_a_new_virtual_path_and_years(backend_module):
     folder = Path(backend_module.PDF_FOLDER) / "test_index"
     write_text_pdf(folder / "2024_original.pdf", "Angebot")

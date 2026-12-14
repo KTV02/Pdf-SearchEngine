@@ -1458,6 +1458,27 @@ def test_settings_changed_and_back_while_a_result_is_applied_keep_cloud_document
     assert found_titles(remote, "gemeinsam") == ["cloud.pdf", "local.pdf"]
 
 
+def test_cloud_documents_keep_their_file_checksum_through_a_remote_rebuild(remote, tmp_path, monkeypatch):
+    module = remote.module
+    cloud_root = tmp_path / "cloud"
+    write_text_pdf(cloud_root / "cloud.pdf", "Wolke gemeinsam")
+    hybrid_index(remote, tmp_path, monkeypatch, cloud_root)
+
+    def checksums():
+        ix, _ = module.create_or_open_index("test_index", check_access=False)
+        with ix.searcher() as searcher:
+            return {fields["title"]: fields.get(module.CLOUD_FILE_CHECKSUM_FIELD)
+                    for fields in searcher.all_stored_fields()}
+
+    before = checksums()
+    assert before["cloud.pdf"] == module.calculate_file_md5(str(cloud_root / "cloud.pdf"))
+    assert before["local.pdf"] is None
+    _, client = remote.add_worker()
+    task = rebuild(remote, tmp_path, client)
+    assert task["status"] == "done"
+    assert checksums() == before
+
+
 def test_result_whose_ids_point_to_other_documents_is_refused(remote, tmp_path, monkeypatch):
     """Deleting one document would remove the other one."""
     from whoosh.fields import ID, Schema, TEXT
