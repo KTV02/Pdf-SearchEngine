@@ -66,6 +66,8 @@ Configure Google Drive and Dropbox return URLs on the same API endpoint the brow
 
 Each index can use standalone local storage, a cloud source, or a hybrid mode. The Admin and Cloud screens configure indexes, cloud connections, and synchronization. OneDrive, Google Drive, Dropbox, and mounted folders are supported; OAuth providers require an application registration and appropriate client credentials. Cloud connection tokens and settings live in the index data directory. Protect and back up that directory along with the PDFs and local configuration.
 
+Deleting or appending to a cloud document changes its file in the cloud too. Google Drive allows several files with the same name in one folder, so there the app changes only a file whose content is the indexed one. If the file changed in Google Drive since the last sync, sync the index first. Documents indexed before this check was added need a unique name in their folder; a rebuild on the server adds the check to them.
+
 Set `BACKUP_ENABLED=true`, `BACKUP_INTERVAL_HOURS`, `BACKUP_RETENTION_COUNT`, and optionally `BACKUP_STORAGE_HOST_PATH` to enable scheduled snapshots, or use the Admin interface to run a backup. Snapshots can contain documents and credentials. Store them somewhere private and test restores independently; a backup on the same disk does not protect against disk loss.
 
 A complete index rebuild, for example after a change of the tokenizer, can run on another, faster computer. See [remote index workers](docs/remote-workers.md).

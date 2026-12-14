@@ -4,6 +4,7 @@ Index schema and PDF text extraction.
 Shared by the backend and by remote index workers (`remote_worker.py`), so this
 module must not import the Flask app or anything with import-time side effects.
 """
+import copy
 import hashlib
 import io
 import logging
@@ -18,14 +19,21 @@ import whoosh.filedb.structfile
 import whoosh.formats
 import whoosh.index
 from PyPDF2 import PdfReader
-from whoosh.fields import ID, TEXT, Schema
+from whoosh.fields import ID, STORED, TEXT, Schema
 
 logger = logging.getLogger(__name__)
 
 # Bump whenever the schema, its analyzers or the extracted fields change: a
 # remote worker with a different value builds incompatible indexes and is
-# refused by the server.
+# refused by the server. Fields that only the server writes, such as
+# CLOUD_FILE_CHECKSUM_FIELD, do not count: a worker never indexes cloud documents.
 INDEX_FORMAT_VERSION = 1
+
+# The MD5 checksum (the one Google Drive reports) of the cloud file that a cloud
+# document was indexed from. It is written in the same commit as the document, so
+# it always describes the indexed content. Documents of uploaded PDFs, and cloud
+# documents indexed by older versions, do not have it.
+CLOUD_FILE_CHECKSUM_FIELD = "file_md5"
 
 
 def create_index_schema():
@@ -35,7 +43,21 @@ def create_index_schema():
         path=TEXT(stored=True),
         content=TEXT(stored=True),
         years=TEXT(stored=True),
+        file_md5=STORED(),
     )
+
+
+def open_index(index_dir):
+    """
+    Opens an existing index. An index created by an older version gets the stored
+    fields added since then, so documents written to it keep them.
+    """
+    ix = whoosh.index.open_dir(index_dir)
+    if CLOUD_FILE_CHECKSUM_FIELD in ix.schema.names():
+        return ix
+    schema = copy.deepcopy(ix.schema)
+    schema.add(CLOUD_FILE_CHECKSUM_FIELD, STORED())
+    return whoosh.index.open_dir(index_dir, schema=schema)
 
 
 # Whoosh stores pickles in its index files, and unpickling can run any code the
@@ -95,6 +117,14 @@ def calculate_file_hash(file_path, chunk_size=1024 * 1024):
         for chunk in iter(lambda: f.read(chunk_size), b""):
             hash_sha256.update(chunk)
     return hash_sha256.hexdigest()
+
+
+def calculate_file_md5(file_path, chunk_size=1024 * 1024):
+    hash_md5 = hashlib.md5(usedforsecurity=False)
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(chunk_size), b""):
+            hash_md5.update(chunk)
+    return hash_md5.hexdigest()
 
 
 def extract_years_from_text(text):
