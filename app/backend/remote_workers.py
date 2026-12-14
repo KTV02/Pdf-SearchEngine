@@ -552,14 +552,20 @@ def is_whoosh_index_file(name):
     return name.startswith((f"{WHOOSH_INDEX_NAME}_", f"_{WHOOSH_INDEX_NAME}_"))
 
 
-def read_index_segments(index_dir, schema):
+def read_index_segments(index_dir, schema, *, verify_schema=False):
     """The segments of an index, refusing names that point outside its folder."""
-    segments = TOC.read(FileStorage(index_dir), WHOOSH_INDEX_NAME, schema=schema).segments
-    for segment in segments:
+    toc = TOC.read(FileStorage(index_dir), WHOOSH_INDEX_NAME, schema=None if verify_schema else schema)
+    if verify_schema and (toc.schema != schema or any(
+        type(toc.schema[name]) is not type(schema[name])
+        or toc.schema[name].analyzer != schema[name].analyzer
+        for name in schema.names()
+    )):
+        raise ValueError("The result uses an incompatible index schema")
+    for segment in toc.segments:
         if not isinstance(segment, W3Segment) or not re.fullmatch(
                 rf"{WHOOSH_INDEX_NAME}_[0-9a-z]{{1,64}}", str(segment.segment_id())):
             raise ValueError("The result index has an unexpected segment")
-    return segments
+    return toc.segments
 
 
 def backup_index_folder(index_dir, backup_dir):

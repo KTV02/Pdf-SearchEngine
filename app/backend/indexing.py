@@ -11,7 +11,8 @@ import logging
 import pickle
 import re
 import types
-from datetime import datetime
+import unicodedata
+from datetime import date, datetime
 
 import whoosh.codec.whoosh3
 import whoosh.columns
@@ -19,7 +20,8 @@ import whoosh.filedb.structfile
 import whoosh.formats
 import whoosh.index
 from PyPDF2 import PdfReader
-from whoosh.fields import ID, STORED, TEXT, Schema
+from whoosh.analysis import LowercaseFilter, RegexTokenizer
+from whoosh.fields import ID, KEYWORD, STORED, TEXT, Schema
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +29,7 @@ logger = logging.getLogger(__name__)
 # remote worker with a different value builds incompatible indexes and is
 # refused by the server. Fields that only the server writes, such as
 # CLOUD_FILE_CHECKSUM_FIELD, do not count: a worker never indexes cloud documents.
-INDEX_FORMAT_VERSION = 1
+INDEX_FORMAT_VERSION = 2
 
 # The MD5 checksum (the one Google Drive reports) of the cloud file that a cloud
 # document was indexed from. It is written in the same commit as the document, so
@@ -36,15 +38,204 @@ INDEX_FORMAT_VERSION = 1
 CLOUD_FILE_CHECKSUM_FIELD = "file_md5"
 
 
-def create_index_schema():
-    return Schema(
-        id=ID(stored=True, unique=True),  # Use the content hash as a unique identifier
-        title=TEXT(stored=True),
-        path=TEXT(stored=True),
-        content=TEXT(stored=True),
-        years=TEXT(stored=True),
-        file_md5=STORED(),
+# Content and title use the same positions. Numeric tokens keep dotted dates
+# and decimals together, even with a thousands separator before the cents.
+TOKEN_PATTERN = (
+    r"(?<![^\W_])(?:\d{1,3}(?:[,.'’]\d{3})+[.,]\d{2}|"
+    r"\d+(?:\.\d+)+(?:,\d{2})?|\d+,\d{2})(?![^\W_])|[^\W_]+"
+)
+RECALL_FIELDS = {"content": "content_recall", "title": "title_recall"}
+PAGE_ENDS_FIELD = "page_ends"
+
+
+def create_index_schema(version=INDEX_FORMAT_VERSION):
+    fields = {
+        "id": ID(stored=True, unique=True),
+        "title": TEXT(stored=True),
+        "path": TEXT(stored=True),
+        "content": TEXT(stored=True),
+        "years": TEXT(stored=True),
+        CLOUD_FILE_CHECKSUM_FIELD: STORED(),
+    }
+    if version == 2:
+        analyzer = RegexTokenizer(TOKEN_PATTERN) | LowercaseFilter()
+        for field in RECALL_FIELDS:
+            fields[field] = TEXT(stored=True, analyzer=analyzer)
+        for field in RECALL_FIELDS.values():
+            fields[field] = KEYWORD()
+        fields[PAGE_ENDS_FIELD] = STORED()
+    elif version != 1:
+        raise ValueError(f"Unknown index format: {version}")
+    return Schema(**fields)
+
+
+def has_search_v2(schema):
+    return all(field in schema for field in RECALL_FIELDS.values())
+
+
+_SEARCH_CHARACTERS = str.maketrans({
+    "\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi",
+    "\ufb04": "ffl", "\ufb05": "st", "\ufb06": "st",
+    "\u00ad": None, "\u200b": None, "\u2060": None, "\ufeff": None,
+    "\u00a0": " ", "\u202f": " ", "\u2007": " ",
+})
+_GERMAN_SPELLING = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"})
+_PDF_EXTENSION = re.compile(r"\.pdf$", re.IGNORECASE)
+_LINE_HYPHEN_END = re.compile(r"-[ \t]*\r?\n")
+_LINE_HYPHEN = re.compile(r"(?<![\w-])([^\W\d_]{3,})-[ \t]*\r?\n[ \t]*([^\W\d_]{3,})(?![\w-])")
+# Common continuations of a split word. Short parts, capitalized continuations,
+# punctuation inside identifiers, and blank lines are deliberately left alone.
+_LINE_CONTINUATIONS = frozenset({
+    "cite", "cites", "dung", "dungen", "fication", "fications", "gung", "gungen", "keit", "keiten",
+    "lung", "lungen", "ment", "ments", "mation", "nung", "nungen", "rung",
+    "rungen", "sion", "sions", "tion", "tions", "tung", "tungen",
+})
+# Full compounds only. Add attested forms here with the terms each should
+# retrieve, and add positive and near-miss cases to the search tests.
+_COMPOUND_TERMS = {
+    **{prefix + "versicherung": ("versicherung",) for prefix in (
+        "haftpflicht", "hausrat", "kranken", "lebens", "pflege", "renten", "unfall",
+    )},
+    "versicherungsbeitrag": ("versicherung", "beitrag"),
+    "versicherungsbeiträge": ("versicherung", "beiträge"),
+    "versicherungsnummer": ("versicherung", "nummer"),
+    "versicherungsvertrag": ("versicherung", "vertrag"),
+}
+_RECALL_WORD = re.compile(
+    r"(?<![^\W_])[^\W\d_]*(?:[äöüß]|versicherung)[^\W\d_]*(?![^\W_])",
+    re.IGNORECASE,
+)
+
+
+def normalize_search_text(text):
+    return text if text.isascii() else unicodedata.normalize("NFC", text.translate(_SEARCH_CHARACTERS))
+
+
+def german_spelling(word):
+    return word.translate(_GERMAN_SPELLING)
+
+
+def join_search_lines(text, components):
+    if not _LINE_HYPHEN_END.search(text):
+        return text
+
+    def join(match):
+        left, right = match.groups()
+        if right not in _LINE_CONTINUATIONS:
+            return match.group()
+        components.update((left.lower(), right))
+        return left + right
+
+    return _LINE_HYPHEN.sub(join, text)
+
+
+def recall_words(text, components):
+    for match in _RECALL_WORD.finditer(text):
+        word = match.group().lower()
+        spelling = german_spelling(word)
+        if spelling != word:
+            components.add(spelling)
+        for part in _COMPOUND_TERMS.get(word, ()):
+            components.add(part)
+            components.add(german_spelling(part))
+    return " ".join(sorted(components))
+
+
+def indexed_title(title):
+    return normalize_search_text(_PDF_EXTENSION.sub("", title))
+
+
+# Date shapes are validated against the calendar. Limit numeric patterns to
+# whole values so a longer identifier cannot supply a date.
+_NUMERIC_DATES = re.compile(
+    r"(?<![\w./-])(?:(?P<iso_year>\d{4})-(?P<iso_month>\d{2})-(?P<iso_day>\d{2})"
+    r"|(?P<day>\d{1,2})(?P<separator>[./-])(?P<month>\d{1,2})(?P=separator)(?P<year>\d{4}))"
+    r"(?!\w|[./-]\d)"
+)
+_MONTH_NAMES = (
+    "januar january jan", "februar february feb", "märz maerz march mär mrz mar",
+    "april apr", "mai may", "juni june jun", "juli july jul", "august aug",
+    "september sept sep", "oktober october okt oct", "november nov", "dezember december dez dec",
+)
+_MONTHS = {name: month for month, names in enumerate(_MONTH_NAMES, 1) for name in names.split()}
+_MONTH_PATTERN = "|".join(sorted(_MONTHS, key=lambda name: (-len(name), name)))
+_NAMED_DATES = re.compile(
+    rf"\b(?:(?P<day>\d{{1,2}})\.?\s+(?P<month>{_MONTH_PATTERN})\.?\s+"
+    rf"|(?P<first_month>{_MONTH_PATTERN})\.?\s+(?P<last_day>\d{{1,2}}),?\s+)"
+    r"(?P<year>\d{4})(?!\w|[./-]\d)",
+    re.IGNORECASE,
+)
+_EXPLICIT_YEAR = re.compile(r"(?<![^\W_])(?:19|20)[0-9]{2}(?![^\W_])")
+
+
+def search_years(pages, title):
+    # Retain the legacy filename conventions (RE2024, Steuer.22), as
+    # well as explicit four-digit years outside the legacy date window.
+    years = set(_EXPLICIT_YEAR.findall(title))
+    years.update(str(year) for year in extract_years_from_title(title))
+
+    def add(year, month, day):
+        try:
+            parsed = date(int(year), int(month), int(day))
+        except ValueError:
+            return
+        years.add(f"{parsed.year:04d}")
+
+    for text in pages:
+        for match in _NUMERIC_DATES.finditer(text):
+            if match["iso_year"]:
+                add(match["iso_year"], match["iso_month"], match["iso_day"])
+            elif match["separator"] == "/" and int(match["month"]) > 12:
+                add(match["year"], match["day"], match["month"])  # Unambiguous US month/day.
+            else:
+                add(match["year"], match["month"], match["day"])
+        for match in _NAMED_DATES.finditer(text):
+            month = (match["month"] or match["first_month"]).lower()
+            add(match["year"], _MONTHS[month], match["day"] or match["last_day"])
+    return ",".join(sorted(years))
+
+
+def document_pages(document):
+    """Recover PDF text from the stored content without reading the PDF again."""
+    content = document["content"]
+    if PAGE_ENDS_FIELD in document:
+        start = 0
+        for offset in document[PAGE_ENDS_FIELD].split(","):
+            end = int(offset)
+            yield content[start:end]
+            start = end + 1  # newline inserted between pages
+        return
+
+    # v1 appended two filename representations to the stored content. When
+    # both are recognizable, remove them from the document-body projection.
+    title = document["title"]
+    title_variants = f"{title}\n{searchable_title_text(title)}"
+    yield "" if content == title_variants else content.removesuffix("\n" + title_variants)
+
+
+def index_document_for_schema(ix, document):
+    """Project a freshly extracted document or stored originals onto this schema."""
+    schema = ix.schema
+    fields = {name: value for name, value in document.items() if name in schema}
+    if not has_search_v2(schema):
+        return fields
+
+    title = indexed_title(fields["title"])
+    components = set()
+    pages = [join_search_lines(normalize_search_text(page), components) for page in document_pages(document)]
+    content = "\n".join(pages)
+    fields.update(
+        title=title,
+        content=content,
+        years=search_years(pages, title),
+        _stored_title=document["title"],
+        _stored_content=document["content"],
     )
+    for name, text, parts in (("title", title, set()), ("content", content, components)):
+        alternatives = recall_words(text, parts)
+        if alternatives:
+            fields[RECALL_FIELDS[name]] = alternatives
+    return fields
 
 
 def open_index(index_dir):
@@ -280,6 +471,12 @@ def build_index_document(file_path, file_title, indexed_path=None, document_id=N
         if title_text and title_text not in content_parts:
             content_parts.append(title_text)
     full_content = "\n".join(content_parts)
+    offset = 0
+    page_ends = []
+    for page in all_content or [""]:
+        offset += len(page)
+        page_ends.append(str(offset))
+        offset += 1
     if metadata_only:
         try:
             content_hash = calculate_file_hash(file_path)
@@ -293,6 +490,7 @@ def build_index_document(file_path, file_title, indexed_path=None, document_id=N
         "title": file_title,
         "path": indexed_path or file_path,
         "content": full_content,
+        PAGE_ENDS_FIELD: ",".join(page_ends),
         "years": ",".join(map(str, sorted(all_years))),
         "content_hash": content_hash,
     }

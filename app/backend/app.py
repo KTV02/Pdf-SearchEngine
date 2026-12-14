@@ -2,14 +2,8 @@
 from flask import Flask, request, jsonify, send_file, Response, send_from_directory, stream_with_context,g
 from whoosh import index
 from whoosh.fields import Schema, TEXT, ID
-from whoosh.query import Every
-from whoosh.query import And, ConstantScoreQuery, Or, FuzzyTerm, NullQuery, Phrase, Prefix, Sequence, Term
-from whoosh.query.wrappers import WrappingQuery
-from whoosh.matching.wrappers import FilterMatcher
-from whoosh.qparser import QueryParser
-from whoosh.collectors import TimeLimit, TimeLimitCollector
+from whoosh.query import And, ConstantScoreQuery, Or, Phrase, Term
 from whoosh.reading import TermNotFound
-from whoosh.qparser.plugins import MultifieldPlugin, PhrasePlugin
 from whoosh.analysis import StemmingAnalyzer
 from PyPDF2 import PdfReader, PdfWriter
 from remote_workers import (
@@ -23,6 +17,7 @@ from remote_workers import (
     RemoteWorkerStore,
     extract_index_archive,
     install_index_files,
+    is_whoosh_index_file,
     manifest_entry_key,
     read_index_segments,
 )
@@ -30,11 +25,16 @@ from indexing import (
     CLOUD_FILE_CHECKSUM_FIELD,
     INDEX_FORMAT_VERSION,
     PDF_MISSING_PAGES_MESSAGE,
+    PAGE_ENDS_FIELD,
     build_index_document,
     calculate_file_hash,
     calculate_file_md5,
     calculate_text_hash,
     create_index_schema,
+    has_search_v2,
+    index_document_for_schema,
+    join_search_lines,
+    normalize_search_text,
     open_index,
     extract_years_from_text,
     extract_years_from_title,
@@ -43,6 +43,9 @@ from indexing import (
     pdf_missing_readable_page_tree,
     restrict_index_unpickling,
     searchable_title_text,
+)
+from search_query import (
+    VALUE_DIGIT_PATTERN, build_exact_value_matcher, is_amount, is_long_number, search_documents,
 )
 from pdf2image import convert_from_path
 import os
@@ -78,7 +81,7 @@ from markupsafe import escape
 import requests
 import threading
 import math
-from collections import Counter, OrderedDict, defaultdict
+from collections import Counter, defaultdict
 import heapq
 from itertools import islice
 from task_queue import TaskQueueManager
@@ -3809,7 +3812,7 @@ def normalize_document_metadata_entry(index_name, raw_entry):
     }
 
 
-def load_document_metadata(index_name):
+def read_document_metadata_entries(index_name):
     validate_index_name(index_name)
     metadata_path = get_document_metadata_path(index_name)
     raw_payload = {}
@@ -3830,6 +3833,11 @@ def load_document_metadata(index_name):
     elif not isinstance(raw_documents, dict):
         raw_documents = {}
 
+    return raw_documents
+
+
+def load_document_metadata(index_name):
+    raw_documents = read_document_metadata_entries(index_name)
     documents = {}
     for doc_id, raw_entry in raw_documents.items():
         if isinstance(raw_entry, dict):
@@ -3923,7 +3931,7 @@ def build_document_metadata_entry(
     }
 
 
-def infer_metadata_from_index_document(index_name, index_document):
+def infer_metadata_from_index_document(index_name, index_document, *, hash_file=True):
     doc_id = index_document.get("id")
     if not doc_id:
         return None
@@ -3939,7 +3947,7 @@ def infer_metadata_from_index_document(index_name, index_document):
         cloud_relative_path = normalize_virtual_path(os.path.relpath(path_value, cloud_root))
 
     file_hash = ""
-    if path_value and os.path.exists(path_value):
+    if hash_file and path_value and os.path.exists(path_value):
         try:
             file_hash = calculate_file_hash(path_value)
         except Exception:
@@ -3990,7 +3998,7 @@ def ensure_document_metadata(index_name, ix=None):
                 else:
                     existing = dict(documents[doc_id])
                     for field in ("title", "path", "years"):
-                        if stored_doc.get(field) and existing.get(field) != stored_doc.get(field):
+                        if field in stored_doc and existing.get(field) != stored_doc[field]:
                             existing[field] = stored_doc.get(field)
                             changed = True
                     documents[doc_id] = normalize_document_metadata_entry(index_name, existing)
@@ -6045,15 +6053,6 @@ def create_or_open_index(index_name, check_access=True):
 
 
 
-def index_document_for_schema(ix, index_document):
-    schema_names = set(ix.schema.names())
-    return {
-        key: value
-        for key, value in index_document.items()
-        if key in schema_names
-    }
-
-
 def add_to_index(
     index_name,
     file_path,
@@ -6092,7 +6091,9 @@ def add_to_index(
             logger.warning(f"Duplicate file detected in index {index_name}: {file_path}. Saving but not indexing")
             raise DuplicateDocumentError("Duplicate file detected — error: already indexed")
 
-    writer.update_document(**index_document_for_schema(ix, index_document))
+    prepared = index_document_for_schema(ix, index_document)
+    writer.update_document(**prepared)
+    index_document["years"] = prepared["years"]
     logger.info(f"Indexed document {file_title} with ID {index_document['id']}.")
 
     if should_commit:
@@ -6555,7 +6556,9 @@ def process_append_document(index_name, doc_id, append_file_path, append_filenam
                                                            item_id=drive_file_id)
             writer = ix.writer()
             writer.delete_by_term("id", doc_id)
-            writer.update_document(**index_document_for_schema(ix, replacement_document))
+            prepared = index_document_for_schema(ix, replacement_document)
+            writer.update_document(**prepared)
+            replacement_document["years"] = prepared["years"]
             writer.commit()
         except Exception as error:
             if writer:
@@ -7593,7 +7596,9 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                     delete_index_document(ix, ensure_writer(), existing_metadata.get("id"))
                     metadata_documents.pop(existing_metadata.get("id"), None)
 
-                ensure_writer().update_document(**index_document_for_schema(ix, index_document))
+                prepared = index_document_for_schema(ix, index_document)
+                ensure_writer().update_document(**prepared)
+                index_document["years"] = prepared["years"]
                 metadata_documents[document_id] = build_document_metadata_entry(
                     index_name,
                     index_document,
@@ -8722,71 +8727,6 @@ SIMILARITY_MAX_CACHED_VALUE_ENTRIES = 200_000
 SIMILARITY_MAX_CHECKED_VALUES = 4 * SIMILARITY_MAX_TERMS
 
 
-def build_exact_value_matcher(value, min_runs=2, max_words_between=0, allow_spaces_in_value=False):
-    """
-    Return a function that tells whether a text contains the value `value` (such
-    as `re-2024-00123` or `1.234,56`) as a whole: the same word runs, separated
-    only by punctuation, and not continued by another number on either side, so
-    `RE-123` is not found in `RE-123-4` or `2-RE-123`. Words next to it are fine
-    (`Nr.:RE-123`). Returns None if the value has fewer than `min_runs` word runs.
-
-    A value with whitespace (a quoted phrase such as `Rechnung RE-123`) must
-    appear as a whole: its words in order, separated by whitespace or punctuation
-    (`Rechnung:RE-123` matches too). The "no number before/after" rule applies at
-    the ends of the phrase only where the phrase itself starts or ends with a
-    number, so `2024-12-11-Rechnung RE-123` matches `Rechnung RE-123`.
-    `max_words_between` allows that many other words between the phrase words
-    (for proximity searches such as `"Rechnung RE-123"~3`).
-    `allow_spaces_in_value` also accepts whitespace between the parts of a value
-    (`RE 2024 00123` or the OCR spacing `RE - 2024 - 00123` for `RE-2024-00123`).
-    """
-    chunk_runs = [runs for runs in (re.findall(r"\w+", chunk) for chunk in (value or "").split()) if runs]
-    if not chunk_runs or sum(len(runs) for runs in chunk_runs) < min_runs:
-        return None
-    separator = r"[^\w]+"
-    if max_words_between:
-        separator = rf"[^\w]+(?:\w+[^\w]+){{0,{int(max_words_between)}}}"
-    part_separator = r"[^\w]+" if allow_spaces_in_value else r"[^\w\s]+"
-    body = separator.join(
-        part_separator.join(re.escape(run) for run in runs) for runs in chunk_runs
-    )
-    check_start = any(VALUE_DIGIT_PATTERN.search(run) for run in chunk_runs[0])
-    check_end = any(VALUE_DIGIT_PATTERN.search(run) for run in chunk_runs[-1])
-    end_guard = r"(?!\w|[^\w\s]+\w*\d)" if check_end else r"(?!\w)"
-    pattern = re.compile(rf"(?<!\w){body}{end_guard}", re.IGNORECASE)
-
-    def is_word_char(char):
-        return char.isalnum() or char == "_"
-
-    def preceded_by_number(text, start):
-        # Skip punctuation directly before the match, then look at the whole word
-        # before it. `(?<!\w)` already excludes a word char right at the start.
-        index = start
-        while index > 0 and not is_word_char(text[index - 1]) and not text[index - 1].isspace():
-            index -= 1
-        if index == start:
-            return False
-        while index > 0 and is_word_char(text[index - 1]):
-            index -= 1
-            if VALUE_DIGIT_PATTERN.match(text, index):
-                return True
-        return False
-
-    def contains(text):
-        text = text or ""
-        # Search again one character after each rejected start instead of using
-        # finditer, which would skip an occurrence overlapping a rejected one.
-        match = pattern.search(text)
-        while match:
-            if not check_start or not preceded_by_number(text, match.start()):
-                return True
-            match = pattern.search(text, match.start() + 1)
-        return False
-
-    return contains
-
-
-VALUE_DIGIT_PATTERN = re.compile(r"\d")
 # Whitespace-delimited chunks that contain a digit, found in one C-level scan. The
 # lookbehind anchors every match at a chunk start, which keeps the scan linear.
 VALUE_DIGIT_CHUNK_PATTERN = re.compile(r"(?<!\S)[^\s\d]*\d\S*")
@@ -8982,6 +8922,8 @@ def select_similarity_terms(
     """
     analyzer = schema["content"].analyzer
     content = content or ""
+    if has_search_v2(schema):
+        content = join_search_lines(normalize_search_text(content), set())
     segment_chars = max(SIMILARITY_SEGMENT_CHARS, math.ceil(len(content) / SIMILARITY_MAX_SEGMENTS))
     segments = split_similarity_segments(content, segment_chars, max_segments=SIMILARITY_MAX_SEGMENTS)
     if not segments:
@@ -9237,14 +9179,14 @@ def select_similarity_terms(
 
 def format_search_hit(hit, index_name=None, metadata_documents=None):
     years = hit.get("years", "")
-    metadata = {}
-    if metadata_documents is not None:
-        metadata = metadata_documents.get(hit["id"], {}) or {}
-    elif index_name:
-        try:
-            metadata = get_document_metadata_entry(index_name, hit["id"]) or {}
-        except Exception:
-            metadata = {}
+    metadata = (metadata_documents or {}).get(hit["id"]) or {}
+    if index_name:
+        if metadata and metadata.get("title") == hit["title"] and metadata.get("path") == hit["path"]:
+            metadata = normalize_document_metadata_entry(index_name, dict(metadata, id=hit["id"]))
+        else:
+            inferred = infer_metadata_from_index_document(index_name, hit, hash_file=False) or {}
+            inferred["indexed_at"] = metadata.get("indexed_at")
+            metadata = inferred
 
     return {
         "title": hit["title"],
@@ -9265,7 +9207,7 @@ def find_similar_documents(ix, source_content, exclude_id=None, limit=10, index_
     results = []
     metadata_documents = None
     if index_name:
-        metadata_documents = ensure_document_metadata(index_name, ix=ix).get("documents", {})
+        metadata_documents = read_document_metadata_entries(index_name)
 
     with ix.searcher() as searcher:
         exact_hits = {}
@@ -9404,8 +9346,6 @@ def perform_maintenance_task(index_name, action, task_id):
         notify_coordinator("task_started", index_name, task_id, job_type, {"action": action})
         update_task_status(task_id, "processing", message=f"{action.capitalize()} in progress...",index_name=index_name)
         index_path = os.path.join(INDEX_FOLDER, index_name)
-        pdf_folder = os.path.join(PDF_FOLDER, index_name)
-        index_config = load_index_config(index_name)
 
         if action == "optimize":
             ix = open_index(index_path)
@@ -9420,111 +9360,14 @@ def perform_maintenance_task(index_name, action, task_id):
             notify_coordinator("task_finished", index_name, task_id, job_type, {"action": action})
 
         elif action == "rebuild":
-            shutil.rmtree(index_path)
-            os.makedirs(index_path, exist_ok=True)
-            save_index_config(index_name, index_config, validate=False)
-
-            schema = create_index_schema()
-            ix = index.create_in(index_path, schema)
-
-            writer = ix.writer()
-            failed = []
-            failed_details = []
-            rebuilt_files = []
-            durations = []
-            pdf_files = []
-            if index_accepts_uploads(index_name, index_config) and os.path.isdir(pdf_folder):
-                pdf_files = sorted(
-                    fname for fname in os.listdir(pdf_folder)
-                    if fname.lower().endswith(".pdf")
-                )
-
-            for position, fname in enumerate(pdf_files):
-                fpath = os.path.join(pdf_folder, fname)
-                started_at = time.monotonic()
-                try:
-                    add_to_index(index_name, fpath, fname, ix=ix, writer=writer)
-                    rebuilt_files.append(fname)
-                except Exception as e:
-                    logger.warning(f"❌ Failed to index {fpath}: {e}")
-                    failed.append(fname)
-                    failed_details.append({"file": fname, "error": str(e)})
-                finally:
-                    durations.append(time.monotonic() - started_at)
-
-                remaining_names = pdf_files[position + 1:]
-                remaining_files = [os.path.join(pdf_folder, name) for name in remaining_names]
-                should_pause, status, estimated_seconds = should_pause_indexing_batch(
-                    remaining_files,
-                    durations,
-                    task_id=task_id,
-                )
-                if status and status.get("restricted"):
-                    result_updates = {
-                        "action": action,
-                        "processed_files": rebuilt_files,
-                        "failed_files": failed,
-                        "failed_details": failed_details,
-                        **build_coordinator_result(status, remaining_files, estimated_seconds),
-                    }
-                    if should_pause:
-                        writer.commit()
-                        await_coordinator_open(
-                            index_name,
-                            task_id,
-                            job_type,
-                            blocked_status="paused",
-                            blocked_message="Index rebuild paused after the current document because heavy jobs are restricted.",
-                            resume_message="Coordinator cleared. Resuming index rebuild...",
-                            pause_state={
-                                "job_type": "maintenance_rebuild",
-                                "phase": "remaining_documents",
-                                "index_name": index_name,
-                                "action": action,
-                                "remaining_files": remaining_files,
-                                "processed_files": rebuilt_files,
-                                "failed_files": failed,
-                                "failed_details": failed_details,
-                            },
-                            result_updates=result_updates,
-                        )
-                        ix = open_index(index_path)
-                        writer = ix.writer()
-                    else:
-                        update_task_status(
-                            task_id,
-                            "processing",
-                            message="Coordinator restriction detected, but remaining rebuild work is below the wrap-up threshold.",
-                            result=task_result_with_updates(task_id, **result_updates),
-                            index_name=index_name,
-                            coordinator=public_coordinator_status(status),
-                        )
-
-            writer.commit()
-            ensure_document_metadata(index_name, ix=ix)
-            cloud_result = None
-            if index_has_cloud_source(index_name, index_config):
-                update_task_status(task_id, "processing", message="Rebuild local store complete. Syncing cloud folder...", index_name=index_name)
-                cloud_result = sync_cloud_documents(
-                    index_name,
-                    task_id,
-                    reason=f"maintenance_{action}",
-                    manage_coordinator=False,
-                )
-            logger.info(f"🔁 Rebuilt index '{index_name}' with {len(failed)} failed files.")
-            update_task_status(task_id, "done", message=f"{action.capitalize()} completed successfully.", result={
-                "message": f"{action.capitalize()} completed successfully.",
-                "action": action,
-                "processed_files": rebuilt_files,
-                "failed_files": failed,
-                "failed_details": failed_details,
-                "cloud_sync": cloud_result
-            }, index_name=index_name)
+            result = rebuild_local_index(index_name, task_id, index_path, read_index_config(index_name))
+            update_task_status(task_id, "done", message="Rebuild completed successfully.", result=result,
+                               index_name=index_name)
             clear_paused_indexing_task(task_id)
             notify_coordinator("task_finished", index_name, task_id, job_type, {
                 "action": action,
-                "processed_count": len(rebuilt_files),
-                "failed_count": len(failed),
+                "processed_count": len(result["processed_files"]),
+                "failed_count": len(result["failed_files"]),
             })
     except Exception as e:
         logger.error(f"💥 Error during index maintenance: {e}", exc_info=True)
@@ -9533,6 +9376,124 @@ def perform_maintenance_task(index_name, action, task_id):
             "action": action,
             "error": str(e),
         })
+
+
+
+def rebuild_local_index(index_name, task_id, index_path, config):
+    """Build the new generation in staging while readers continue using the old one."""
+    accepts_uploads = index_accepts_uploads(index_name, config)
+    cloud_source = remote_rebuild_cloud_source(config)
+    pdf_folder = os.path.join(PDF_FOLDER, index_name)
+    manifest = list_index_pdf_files(index_name) if accepts_uploads else []
+    # Checking exists_in separately also reads the table of contents, which
+    # can itself be the reason an administrator requested a repair.
+    has_index_files = any(is_whoosh_index_file(name) for name in os.listdir(index_path))
+    live = open_live_index(index_name, config) if has_index_files else None
+    repairing = has_index_files and live is None
+    migrating = live is not None and not has_search_v2(live.searcher.schema)
+    rebuilt = []
+    failed = []
+    durations = []
+    paths = [os.path.join(pdf_folder, entry["name"]) for entry in manifest]
+    backup_path = os.path.join(REMOTE_WORKER_STAGING_FOLDER, "previous", index_name)
+    try:
+        if accepts_uploads:
+            if not os.path.isdir(pdf_folder):
+                raise RuntimeError("The PDF storage is unavailable.")
+            if has_index_files:
+                ensure_pdfs_available(manifest, live)
+
+        os.makedirs(REMOTE_WORKER_STAGING_FOLDER, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="local-rebuild-", dir=REMOTE_WORKER_STAGING_FOLDER) as staging:
+            ix = index.create_in(staging, create_index_schema())
+            taken_ids = set()
+            with ix.writer() as writer:
+                if live:
+                    for docnum in live.cloud.values():
+                        document = live.document(docnum)
+                        writer.add_document(**index_document_for_schema(ix, document))
+                        taken_ids.add(document["id"])
+                for position, (entry, path) in enumerate(zip(manifest, paths)):
+                    started_at = time.monotonic()
+                    name = entry["name"]
+                    try:
+                        document = build_index_document(path, name)
+                    except Exception as error:
+                        if repairing:
+                            raise RuntimeError(f"Cannot repair the index because {name} is unreadable") from error
+                        message = str(error)
+                        if live and path in live.uploads:
+                            document = live.document(live.uploads[path])
+                            if document["id"] not in taken_ids:
+                                writer.add_document(**index_document_for_schema(ix, document))
+                                taken_ids.add(document["id"])
+                                message += " (its previous version stays in the index)"
+                        failed.append({"file": name, "error": message})
+                    else:
+                        if document["id"] in taken_ids:
+                            failed.append({"file": name, "error": "Duplicate file detected — error: already indexed"})
+                        else:
+                            writer.add_document(**index_document_for_schema(ix, document))
+                            taken_ids.add(document["id"])
+                            rebuilt.append(name)
+                    durations.append(time.monotonic() - started_at)
+
+                    remaining = paths[position + 1:]
+                    should_pause, status, estimated_seconds = should_pause_indexing_batch(
+                        remaining, durations, task_id=task_id,
+                    )
+                    if should_pause:
+                        await_coordinator_open(
+                            index_name, task_id, "maintenance_rebuild",
+                            blocked_status="paused",
+                            blocked_message="Index rebuild paused after the current document because heavy jobs are restricted.",
+                            resume_message="Coordinator cleared. Resuming index rebuild...",
+                            pause_state={"job_type": "maintenance_rebuild", "action": "rebuild", "index_name": index_name},
+                            result_updates={
+                                "action": "rebuild",
+                                "processed_files": rebuilt,
+                                "failed_files": [item["file"] for item in failed],
+                                "failed_details": failed,
+                                **build_coordinator_result(status, remaining, estimated_seconds),
+                            },
+                        )
+
+            with index_publication_lock:
+                current = read_index_config(index_name)
+                if (remote_rebuild_cloud_source(current) != cloud_source
+                        or index_accepts_uploads(index_name, current) != accepts_uploads):
+                    raise RuntimeError("The index settings changed during the rebuild. Run it again.")
+                if accepts_uploads and (not os.path.isdir(pdf_folder) or list_index_pdf_files(index_name) != manifest):
+                    raise RuntimeError("The PDFs changed during the rebuild. Run it again.")
+                install_index_files(staging, index_path, backup_path, ix.schema)
+    finally:
+        if live:
+            live.close()
+
+    ensure_document_metadata(index_name)
+    cloud_result = None
+    sync_task = None
+    if index_has_cloud_source(index_name, config):
+        if migrating or repairing:
+            # A repair has no stored cloud originals. Reconciliation above
+            # removed stale metadata, so sync will reindex even unchanged PDFs.
+            sync_task = queue_cloud_sync_task(index_name, reason="maintenance_rebuild")
+        else:
+            update_task_status(task_id, "processing", message="Index rebuilt. Syncing cloud folder...",
+                               index_name=index_name)
+            cloud_result = sync_cloud_documents(index_name, task_id, reason="maintenance_rebuild",
+                                                manage_coordinator=False)
+    return {
+        "message": "Rebuild completed successfully.",
+        "action": "rebuild",
+        "processed_files": rebuilt,
+        "failed_files": [item["file"] for item in failed],
+        "failed_details": failed,
+        "previous_index_backup": backup_path,
+        "repaired_unreadable_index": repairing,
+        "cloud_sync": cloud_result,
+        "cloud_sync_task_id": sync_task,
+    }
 
 
 
@@ -9719,400 +9680,17 @@ def index_info():
 # DEBUG!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 
-# From this many digits on, a value counts as a long number (invoice, customer or
-# contract number, date) and is only matched exactly. Shorter values such as
-# amounts also find near variants.
-LONG_NUMBER_MIN_DIGITS = 7
-
-
-# Amounts such as `12.345,67`, `1,234,567.89` or `12345,67` (optionally with a
-# sign or currency symbol) are not identifiers: they get near variants like any
-# other amount, however many digits they have.
-AMOUNT_PATTERN = re.compile(r"[+-]?(?:\d{1,3}(?:[.,'’]\d{3})+|\d+)[.,]\d{2}")
-
-
-def is_amount(value):
-    return AMOUNT_PATTERN.fullmatch((value or "").strip().strip("€$£").strip()) is not None
-
-
-def is_long_number(value):
-    """An identifier, date or other value with at least 7 digits; not an amount."""
-    return (
-        len(VALUE_DIGIT_PATTERN.findall(value or "")) >= LONG_NUMBER_MIN_DIGITS
-        and not is_amount(value)
-    )
-
-
-def query_has_long_number(query_str):
-    """Whether any word of a search query is a long number, ignoring query syntax."""
-    for chunk in (query_str or "").split():
-        chunk = re.sub(r"\^[\d.]+$", "", re.sub(r"^\w+:", "", chunk)).strip('()"+-~')
-        if is_long_number(chunk):
-            return True
-    return False
-
-
-class VerifiedDocnums:
-    """Set-like view: a document is "in" it if its stored field contains the value."""
-
-    def __init__(self, searcher, contains, fieldname):
-        self._searcher = searcher
-        self._contains = contains
-        self._fieldname = fieldname
-        self._cache = {}
-
-    def __contains__(self, docnum):
-        if docnum not in self._cache:
-            stored = recent_stored_fields(self._searcher, docnum)
-            self._cache[docnum] = self._contains(stored.get(self._fieldname))
-        return self._cache[docnum]
-
-
-RECENT_STORED_FIELDS_LIMIT = 16
-
-
-def recent_stored_fields(searcher, docnum):
-    """
-    Stored fields with a small per-searcher cache: the title and the content check
-    of one long number (and several numbers in one query) look at the same
-    document right after each other, so it is read only once.
-    """
-    cache = getattr(searcher, "_pdfsearch_recent_stored_fields", None)
-    if cache is None:
-        cache = OrderedDict()
-        searcher._pdfsearch_recent_stored_fields = cache
-    if docnum in cache:
-        cache.move_to_end(docnum)
-        return cache[docnum]
-    stored = searcher.stored_fields(docnum)
-    cache[docnum] = stored
-    if len(cache) > RECENT_STORED_FIELDS_LIMIT:
-        cache.popitem(last=False)
-    return stored
-
-
-class ExactValueFilterMatcher(FilterMatcher):
-    # Block-quality skipping would move the child past the filter.
-    def supports_block_quality(self):
-        return False
-
-
-class ExactValueQuery(WrappingQuery):
-    """
-    Matches what `child` (the index query for a long number) matches, but only in
-    documents whose stored field contains the exact value: the index drops
-    one-character tokens, so `RE-2024-1-00123` would otherwise also match
-    `RE-2024-2-00123`. Documents are checked lazily, so inside an AND only the
-    documents that also match the other parts are read. Scores stay the child's.
-    """
-
-    def __init__(self, child, value, fieldname, max_words_between=0):
-        WrappingQuery.__init__(self, child)
-        self.value = value
-        self.fieldname = fieldname
-        self.max_words_between = max_words_between
-        self._contains = build_exact_value_matcher(
-            value, min_runs=1, max_words_between=max_words_between, allow_spaces_in_value=True
-        )
-
-    def __repr__(self):
-        return f"{self.__class__.__name__}({self.child!r}, {self.value!r}, {self.fieldname!r})"
-
-    # Whoosh reads `boost` on every child when it flattens nested groups
-    # (`rechnung OR 4711815`); WrappingQuery has none, so use the child's.
-    @property
-    def boost(self):
-        return getattr(self.child, "boost", 1.0)
-
-    @boost.setter
-    def boost(self, value):
-        self.child.boost = value
-
-    def __eq__(self, other):
-        return (
-            other.__class__ is self.__class__
-            and self.child == other.child
-            and self.value == other.value
-            and self.fieldname == other.fieldname
-            and self.max_words_between == other.max_words_between
-        )
-
-    def __hash__(self):
-        return hash((self.__class__.__name__, self.child, self.value, self.fieldname, self.max_words_between))
-
-    def _rewrap(self, child):
-        if child is NullQuery:
-            return child
-        return self.__class__(child, self.value, self.fieldname, self.max_words_between)
-
-    def normalize(self):
-        # WrappingQuery does not normalize its child (a one-word Phrase must
-        # become a Term, e.g. on fields without positions).
-        return self._rewrap(self.child.normalize())
-
-    def matcher(self, searcher, context=None):
-        matcher = self.child.matcher(searcher, context)
-        if not matcher.is_active():
-            return matcher
-        return ExactValueFilterMatcher(matcher, VerifiedDocnums(searcher, self._contains, self.fieldname))
-
-
-def dotted_suffix_query(fieldname, words, slop=1):
-    """
-    The index tokenizer keeps dotted words together, so the title `Rechnung
-    1234567.pdf` is indexed as `rechnung`, `1234567.pdf`, and neither `1234567` nor
-    `"Rechnung 1234567"` matches it. This query matches the words followed by such
-    a dotted suffix. Callers verify the exact value against the stored text.
-    """
-    if not words:
-        return None
-    last = Prefix(fieldname, f"{words[-1]}.")
-    if len(words) == 1:
-        return last
-    return Sequence([Term(fieldname, word) for word in words[:-1]] + [last], slop=slop)
-
-
-def exact_long_number_query(query, value, fieldname):
-    """Wrap the index query for `value` in an exact check if it is a long number."""
-    if (
-        query is None
-        or query is NullQuery
-        or not fieldname
-        or not is_long_number(value)
-        or build_exact_value_matcher(value, min_runs=1) is None
-    ):
-        return query
-    return ExactValueQuery(query, value, fieldname)
-
-
-class ExactValuePhrasePlugin(PhrasePlugin):
-    """
-    Long numbers in quotes (`"RE-2024-1-00123"`, `"Rechnung RE-2024-1-00123"`) get
-    the exact check too: the stored text must contain the whole phrase with the
-    exact number.
-    """
-
-    class PhraseNode(PhrasePlugin.PhraseNode):
-        def query(self, parser):
-            query = PhrasePlugin.PhraseNode.query(self, parser)
-            fieldname = self.fieldname or parser.fieldname
-            text = self.text or ""
-            chunks = text.split()
-            if query is None or query is NullQuery or not fieldname or not any(is_long_number(chunk) for chunk in chunks):
-                return query
-            # `Rechnung 1234567.pdf`: the index keeps `1234567.pdf` as one token.
-            words = [token.text for token in parser.schema[fieldname].analyzer(text)]
-            if not words:
-                return query  # Nothing indexed to match (`"1-2-3-4-5-6-7"`).
-            alternative = dotted_suffix_query(fieldname, words, slop=self.slop)
-            if alternative is not None:
-                query = Or([query, alternative])
-            # The whole phrase is checked, so the long number must be the one at
-            # the phrase, not another occurrence elsewhere in the document. With a
-            # proximity (`"Rechnung 1234567"~3`) words in between are allowed;
-            # the index skips stop words and one-letter words, so the text check
-            # allows twice as many.
-            max_words_between = 2 * (self.slop - 1) if self.slop > 1 else 0
-            return ExactValueQuery(query, text, fieldname, max_words_between=max_words_between)
-
-    class PhraseTagger(PhrasePlugin.PhraseTagger):
-        def create(self, parser, match):
-            node = PhrasePlugin.PhraseTagger.create(self, parser, match)
-            return ExactValuePhrasePlugin.PhraseNode(node.text, node.textstartchar, node.slop)
-
-    def taggers(self, parser):
-        return [(self.PhraseTagger(self.expr), 0)]
-
-
-class PhraseMultitokenQueryParser(QueryParser):
-    """
-    The index tokenizer splits `123,45` into `123` and `45`. The default parser
-    would join them with AND and match any document that contains both numbers
-    anywhere. For values with digits (amounts, invoice numbers) a phrase requires
-    the parts side by side instead. Words such as `alpha-beta` keep the default.
-    The index stores positions, so existing indexes need no rebuild.
-
-    With `exact_long_numbers`, every long number in the query (plain or quoted,
-    inside groups, fields, boosts and boolean operators) matches only exactly.
-    Wildcards are left as they are. (Fuzzy syntax is not enabled in this parser,
-    so `4711815~` is the plain, exact number.)
-    """
-
-    def __init__(self, *args, exact_long_numbers=False, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.exact_long_numbers = exact_long_numbers
-        if exact_long_numbers:
-            self.remove_plugin_class(PhrasePlugin)
-            self.add_plugin(ExactValuePhrasePlugin())
-
-    def term_query(self, fieldname, text, termclass, boost=1.0, tokenize=True, removestops=True):
-        # Decide on the raw input: the analyzer may already have dropped the digit
-        # (`alpha-1-beta` becomes `alpha`, `beta`).
-        self._raw_term_has_digit = bool(VALUE_DIGIT_PATTERN.search(text))
-        query = super().term_query(fieldname, text, termclass, boost, tokenize, removestops)
-        if self.exact_long_numbers and termclass is Term:
-            query = exact_long_number_query(query, text, fieldname)
-        return query
-
-    def multitoken_query(self, spec, texts, fieldname, termclass, boost):
-        if getattr(self, "_raw_term_has_digit", False):
-            spec = "phrase"
-        return super().multitoken_query(spec, texts, fieldname, termclass, boost)
-
-
-FUZZY_SEARCH_TIME_LIMIT_SECONDS = 0.5
-
-
-def parse_single_value_query(query_str, field_names):
-    """
-    Return (value, field names to check) if the query is a single value, such as
-    `RE-2024-1-00123`, `"RE-2024-1-00123"`, `(RE-2024-1-00123)` or
-    `content:RE-2024-1-00123`; otherwise (None, field names).
-    """
-    value = (query_str or "").strip()
-    fields = ("content", "title")
-    while True:
-        if len(value) > 2 and value[0] == "(" and value[-1] == ")":
-            value = value[1:-1].strip()
-            continue
-        prefix, separator, rest = value.partition(":")
-        if separator and prefix in field_names and prefix in ("content", "title") and rest:
-            fields = (prefix,)
-            value = rest.strip()
-            continue
-        break
-    if len(value) > 2 and value[0] == value[-1] == '"':
-        # Inside quotes everything is literal text, parentheses included.
-        value = value[1:-1]
-        return (value, fields) if re.fullmatch(r'[^\s"]+', value) else (None, fields)
-    if re.fullmatch(r'[^\s"*?()^~]+', value) and value.split(":", 1)[0] not in field_names:
-        return value, fields
-    return None, fields
-
-
-def build_search_query_parser(fieldnames, schema, fieldboosts=None, exact_long_numbers=False):
-    # Same setup as whoosh.qparser.MultifieldParser, which is a factory function.
-    parser = PhraseMultitokenQueryParser(None, schema, exact_long_numbers=exact_long_numbers)
-    parser.add_plugin(MultifieldPlugin(fieldnames, fieldboosts=fieldboosts))
-    return parser
-
-
 @app.route('/search', methods=['GET'])
 def search():
-    """
-    Search for documents within a specific index with enhanced query flexibility,
-    including fuzzy and partial matches, and support for title boosting.
-    """
     query_str = request.args.get('q', '').strip()
     try:
         ix, index_name = create_or_open_index(request.args.get("index_name"))
-        results = []
-        metadata_documents = ensure_document_metadata(index_name, ix=ix).get("documents", {})
-
+        metadata = read_document_metadata_entries(index_name)
         with ix.searcher() as searcher:
-            # Long numbers such as `4711815` or `RE-2024-1-00123` must match exactly,
-            # checked against the stored text: the index drops one-character tokens,
-            # so the query alone would also match `RE-2024-2-00123` or `4711815-4`.
-            # A query that is just one value is checked lazily on the ranked hits,
-            # which reads only as many documents as needed for 50 results. Any other
-            # query checks every long number inside the parsed query.
-            long_number = query_has_long_number(query_str)
-            single_value, value_fields = parse_single_value_query(query_str, ix.schema.names())
-            is_single_value = single_value is not None
-            contains_value = None
-            if long_number and is_single_value:
-                contains_value = build_exact_value_matcher(
-                    single_value, min_runs=1, allow_spaces_in_value=True
-                )
-
-            # Parse across title and content with field boosts; split numbers become phrases
-            qp = build_search_query_parser(
-                ["title", "content"],
-                schema=ix.schema,
-                fieldboosts={"title": 2.0, "content": 1.0},  # Boost title relevance
-                exact_long_numbers=long_number and contains_value is None,
-            )
-            main_query = qp.parse(query_str)
-
-            if contains_value:
-                # Also match the value followed by a dotted suffix (`1234567.pdf`);
-                # the exact check on the hits keeps only real occurrences.
-                words = [token.text for token in ix.schema["content"].analyzer(single_value)]
-                alternatives = [dotted_suffix_query(field_name, words) for field_name in value_fields]
-                exact_query = Or([main_query] + [query for query in alternatives if query is not None])
-            elif long_number:
-                exact_query = main_query
-            else:
-                # Add partial match queries (e.g., searching for substrings)
-                exact_query = Or([
-                    main_query,
-                    Term("title", query_str.lower()),
-                    Term("content", query_str.lower()),
-                ])
-
-            result_limit = 50
-            seen_docnums = set()
-            # With a value check, rejected hits must not use up the 50 places, so all
-            # hits are ranked and checked lazily until 50 verified ones are found.
-            hits = searcher.search(exact_query, limit=None if contains_value else result_limit)
-            for hit in hits:
-                if contains_value and not any(
-                    contains_value(hit.get(field_name)) for field_name in value_fields
-                ):
-                    continue
-                seen_docnums.add(hit.docnum)
-                results.append(format_search_hit(hit, index_name=index_name, metadata_documents=metadata_documents))
-                if len(results) >= result_limit:
-                    break
-
-            # Near variants (typos, `123,45` also finds `123.46`) come after all exact
-            # hits, so a long document with the exact value never ranks below a short
-            # one with a variant. Long numbers get no variants: a near invoice number
-            # is a different invoice.
-            if not long_number and len(results) < result_limit:
-                # A single value keeps its field (`title:123,45` only searches titles).
-                fuzzy_value = (single_value if is_single_value else query_str).lower()
-                fuzzy_fields = value_fields if is_single_value else ("title", "content")
-                fuzzy_queries = [
-                    FuzzyTerm(field_name, fuzzy_value, maxdist=2) for field_name in fuzzy_fields
-                ]
-                # The index splits `123,45` into `123` and `45`, so the whole-string
-                # fuzzy term never sees `123,46`. A sequence of fuzzy parts does.
-                if is_single_value and VALUE_DIGIT_PATTERN.search(single_value):
-                    parts = [token.text for token in ix.schema["content"].analyzer(single_value)]
-                    if len(parts) > 1:
-                        for field_name in fuzzy_fields:
-                            fuzzy_queries.append(Sequence([
-                                FuzzyTerm(field_name, part, maxdist=1) for part in parts
-                            ]))
-                fuzzy_query = Or(fuzzy_queries)
-                # The default matcher yields hits one by one, so the time limit
-                # below can stop it; Whoosh's array matcher for small segments
-                # preloads blocks of 2,048 documents and cannot be interrupted.
-                fuzzy_query.matcher_type = Or.DEFAULT_MATCHER
-                # Variants of short numbers (`12x`, `4x`) occur in almost every
-                # invoice, so the fuzzy part sequence can be slow on a large index.
-                # Near variants are a bonus: stop after the time limit and keep the
-                # variants found so far.
-                # (TimeLimitCollector bypasses a wrapped collector's mask, so exact
-                # hits are skipped here instead.)
-                collector = TimeLimitCollector(
-                    searcher.collector(limit=result_limit - len(results) + len(seen_docnums)),
-                    timelimit=FUZZY_SEARCH_TIME_LIMIT_SECONDS,
-                    use_alarm=False,  # SIGALRM only works in the main thread.
-                )
-                try:
-                    searcher.search_with_collector(fuzzy_query, collector)
-                except TimeLimit:
-                    collector.finish()  # Stops the timer; the hits so far stay.
-                    logger.info(f"Fuzzy search for {query_str!r} stopped after the time limit.")
-                for hit in collector.results():
-                    if hit.docnum in seen_docnums:
-                        continue
-                    results.append(format_search_hit(hit, index_name=index_name, metadata_documents=metadata_documents))
-                    if len(results) >= result_limit:
-                        break
-
+            results = [
+                format_search_hit(hit, index_name=index_name, metadata_documents=metadata)
+                for hit in search_documents(searcher, query_str)
+            ]
         return jsonify(results)
 
     except PermissionError as e:
@@ -11188,19 +10766,29 @@ def validate_remote_index(index_dir, summary, job, manifest):
             raise ValueError("The result summary lists unexpected documents")
         expected[doc_id] = (name, os.path.join(pdf_folder, name))
     schema = create_index_schema()
-    read_index_segments(index_dir, schema)
+    read_index_segments(index_dir, schema, verify_schema=True)
     # The server's own schema, not the one in the uploaded file.
     ix = index.open_dir(index_dir, schema=schema)
+    required_fields = {name for name in schema.names() if schema[name].stored}
+    required_fields.remove(CLOUD_FILE_CHECKSUM_FIELD)  # Server-only cloud checksum.
     with ix.searcher() as searcher:
         reader = searcher.reader()
         seen = set()
         for docnum in reader.all_doc_ids():
             stored = reader.stored_fields(docnum)
-            # Only the server writes the checksum of a cloud file.
-            if (set(stored) != set(schema.names()) - {CLOUD_FILE_CHECKSUM_FIELD}
+            if (set(stored) != required_fields
                     or any(not isinstance(value, str) for value in stored.values())
                     or expected.get(stored["id"]) != (stored["title"], stored["path"])):
                 raise ValueError("The result index does not match its summary")
+            previous = -1
+            content = stored["content"]
+            offsets = stored[PAGE_ENDS_FIELD]
+            for raw_offset in offsets.split(","):
+                offset = int(raw_offset)
+                if (not previous < offset <= len(content)
+                        or (offsets != "0" and offset < len(content) and content[offset] != "\n")):
+                    raise ValueError("The result index has unexpected page boundaries")
+                previous = offset
             # Deletions and updates look a document up by its id.
             try:
                 found = list(reader.postings("id", stored["id"]).all_ids())
@@ -11456,7 +11044,8 @@ def recover_remote_worker_jobs():
                 os.remove(os.path.join(REMOTE_WORKER_STAGING_FOLDER, name))
             except OSError:
                 logger.warning("Unable to remove an incomplete upload", exc_info=True)
-        elif name not in keep:
+        elif name not in keep and not name.startswith("local-rebuild-"):
+            # A delayed recovery can overlap with a running local rebuild.
             remove_remote_job_files(name)
 
 

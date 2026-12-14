@@ -121,6 +121,10 @@ docker compose -f docker-compose.yml -f compose.release.yml up -d --no-build
 
 The overlay selects matching backend, frontend and mail-processor images from GHCR for Linux amd64 or arm64. The ClamAV image is pinned by digest. Installation settings and data volumes come from the base Compose file. For an existing stack, keep its Compose project name with `-p` or `COMPOSE_PROJECT_NAME` and preserve its local overrides. Open the same loopback URL described above.
 
+## Search
+
+See [search syntax, index upgrades and benchmark reproduction](docs/search.md).
+
 ## Development and tests
 
 The Flask backend is in `app/backend`, the static frontend in `app/frontend`, and email processing in `app/email_processor`. The services build from Dockerfiles with pinned runtime images and dependency lock files. `app/docker-compose.yml` is the shared service definition; root `compose.yaml` includes it. `compose.override.yaml`, `.env` files, and `app/data/` are local-only. Change application code in Git, and place machine-specific settings in those local files.

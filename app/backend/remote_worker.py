@@ -37,7 +37,7 @@ import time
 import requests
 from whoosh import index
 
-from indexing import INDEX_FORMAT_VERSION, build_index_document, create_index_schema
+from indexing import INDEX_FORMAT_VERSION, build_index_document, create_index_schema, index_document_for_schema
 from remote_workers import (
     WORKER_HEARTBEAT_SECONDS, WORKER_LEASE_HEADER, WORKER_PROTOCOL_VERSION, manifest_entry_key,
     write_index_archive,
@@ -51,7 +51,6 @@ PROGRESS_INTERVAL_SECONDS = 5
 # Waits between attempts while the server is unreachable or restarting. Together
 # shorter than the time after which the server takes the job back (15 minutes).
 RETRY_DELAYS_SECONDS = (5, 10, 20, 30, 60, 60, 60, 60, 60, 60)
-INDEX_FIELDS = ("id", "title", "path", "content", "years")
 
 
 class JobCancelled(Exception):
@@ -293,7 +292,7 @@ def build_index(job, local_paths, index_dir, processes, report):
                                "error": "Duplicate file detected — error: already indexed"})
             else:
                 seen_ids.add(value["id"])
-                writer.add_document(**{field: value[field] for field in INDEX_FIELDS})
+                writer.add_document(**index_document_for_schema(ix, value))
                 documents.append({"file": entry["n"], "id": value["id"], "title": value["title"]})
             report("indexing", position + 1, len(entries))
         report("optimizing", len(entries), len(entries), force=True)
