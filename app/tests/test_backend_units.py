@@ -1540,8 +1540,9 @@ def test_similar_documents_uses_shared_invoice_number_and_date(backend_module):
     assert response.json["results"][0]["id"] == "reminder"
 
 
-def test_similar_documents_matches_amount_as_phrase(backend_module):
-    ix, _ = backend_module.create_or_open_index("test_index", check_access=False)
+@pytest.mark.parametrize("version, amount_key", [(1, ("1.234", "56")), (2, "1.234,56")])
+def test_similar_documents_matches_amount_as_phrase(backend_module, version, amount_key):
+    ix = create_test_index(backend_module, version)
     writer = ix.writer()
     writer.update_document(
         id="invoice",
@@ -1570,7 +1571,7 @@ def test_similar_documents_matches_amount_as_phrase(backend_module):
         selected = backend_module.select_similarity_terms(
             searcher, ix.schema, "Gesamtbetrag 1.234,56 EUR", min_document_frequency=2
         )
-    assert ("1.234,56", ("1.234", "56")) in selected
+    assert ("1.234,56", amount_key) in selected
     assert all(key != "1.234" for _, key in selected)
 
     client = backend_module.app.test_client()
@@ -1697,8 +1698,16 @@ def test_ocr_passes_german_and_english_to_tesseract(monkeypatch, tmp_path):
     assert calls == ["deu+eng"]
 
 
-def index_test_documents(backend_module, documents):
-    ix, _ = backend_module.create_or_open_index("test_index", check_access=False)
+def create_test_index(backend_module, version):
+    from whoosh import index as whoosh_index
+
+    folder = Path(backend_module.get_index_folder_path("test_index"))
+    folder.mkdir(parents=True, exist_ok=True)
+    return whoosh_index.create_in(str(folder), backend_module.create_index_schema(version))
+
+
+def index_test_documents(backend_module, documents, version=2):
+    ix = create_test_index(backend_module, version)
     writer = ix.writer()
     for doc_id, content in documents.items():
         writer.update_document(id=doc_id, title=f"{doc_id}.pdf", path=f"/tmp/{doc_id}.pdf",
@@ -1764,7 +1773,7 @@ def test_similarity_links_invoices_sharing_a_lossy_identifier(backend_module):
         "source": "Rechnung RE-1-123",
         "partner": "Mahnung RE-1-123",
         "decoy": "Beleg RE-2-123",
-    })
+    }, version=1)
     with ix.searcher() as searcher:
         selected = backend_module.select_similarity_terms(
             searcher, ix.schema, "Rechnung RE-1-123", min_document_frequency=2
@@ -1907,7 +1916,7 @@ def test_search_long_identifier_is_not_found_inside_a_longer_identifier(backend_
 def test_search_finds_exact_identifier_behind_many_lossy_matches(backend_module):
     documents = {f"lossy-{index}": "Rechnung RE-2024-2-00123" for index in range(200)}
     documents["wanted"] = "Rechnung RE-2024-1-00123"
-    index_test_documents(backend_module, documents)
+    index_test_documents(backend_module, documents, version=1)
     assert search_ids(backend_module, "RE-2024-1-00123") == ["wanted"]
 
 
@@ -1965,7 +1974,7 @@ def test_similarity_keeps_every_value_behind_the_same_index_tokens(backend_modul
     ix = index_test_documents(backend_module, {
         "source": "RE-1-123 RE-2-123",
         "partner": "Mahnung RE-2-123",
-    })
+    }, version=1)
     with ix.searcher() as searcher:
         selected = backend_module.select_similarity_terms(
             searcher, ix.schema, "RE-1-123 RE-2-123", min_document_frequency=2
@@ -2007,7 +2016,7 @@ def test_similarity_builds_each_value_index_once_per_request(backend_module, mon
     ix = index_test_documents(backend_module, {
         "source": source,
         "other": " ".join(f"ID{index}-2" for index in range(50)),
-    })
+    }, version=1)
     built = []
     original = backend_module.NumericValueIndex
 
@@ -3306,7 +3315,9 @@ def test_search_with_unindexable_long_number_does_not_fail(backend_module, query
 
 def test_fuzzy_search_stops_at_time_limit_and_keeps_results(backend_module, monkeypatch):
     index_test_documents(backend_module, {"exact": "Betrag 123,45", "variant": "Betrag 123,46"})
-    monkeypatch.setattr(backend_module, "FUZZY_SEARCH_TIME_LIMIT_SECONDS", 0.0)
+    import search_query
+
+    monkeypatch.setattr(search_query, "FUZZY_SEARCH_TIME_LIMIT_SECONDS", 0.0)
     response = backend_module.app.test_client().get(
         "/search", query_string={"index_name": "test_index", "q": "123,45"}, headers=BYPASS_HEADERS
     )
@@ -3316,15 +3327,17 @@ def test_fuzzy_search_stops_at_time_limit_and_keeps_results(backend_module, monk
 
 def test_fuzzy_search_time_limit_keeps_hits_found_so_far(backend_module, monkeypatch):
     index_test_documents(backend_module, {"variant": "Betrag 123,46", "exact": "Betrag 123,45"})
-    original = backend_module.TimeLimitCollector
+    import search_query
+
+    original = search_query.TimeLimitCollector
 
     class TimesOutAfterFirstHit(original):
         def collect_matches(self):
             for sub_docnum in self.child.matches():
                 self.child.collect(sub_docnum)
-                raise backend_module.TimeLimit
+                raise search_query.TimeLimit
 
-    monkeypatch.setattr(backend_module, "TimeLimitCollector", TimesOutAfterFirstHit)
+    monkeypatch.setattr(search_query, "TimeLimitCollector", TimesOutAfterFirstHit)
     assert search_ids(backend_module, "123,45") == ["exact", "variant"]
 
 

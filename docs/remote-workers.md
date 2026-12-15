@@ -59,14 +59,14 @@ Use one token per computer. Two programs with the same token would take the job 
 
 ## Good to know
 
-- **Versions.** Worker and server must agree on the index format. The server refuses a worker that does not fit and the worker's log says so. Update the worker together with the server, and always before a rebuild for a new tokenizer.
+- **Versions.** Worker and server must agree on the index format. The server refuses a worker that does not fit and the worker's log says so. Update the worker together with the server before rebuilding. See [search formats and rollback](search.md#rebuild-and-rollback) for indexes that still use format 1.
 - **Interruptions.** Short connection losses and server restarts do not matter. If the worker restarts or is silent for 15 minutes, the job goes back to the queue and starts again later. Downloaded PDFs are cached, so the second attempt is faster. After five attempts the job fails and the index stays as it was.
 - **Server updates.** A job that waits or runs on a worker does not count as a running document job, so it does not block an automatic deploy.
 - **GPU.** The panel lists a worker's GPU for information. Text extraction and indexing use only the CPU.
 - **Cloud documents.** Only PDFs stored on the server are sent to the worker. For an index that also has a cloud folder, the new index keeps the cloud documents of the current one, and an ordinary cloud sync starts after the switch. Indexes with cloud documents only cannot be rebuilt remotely.
 - **Unreadable files.** The server tries the files that the worker could not read itself. If that fails too, the document of the current index is kept. The finished task lists these files.
 - **Changed settings.** A job ends without a change if its index becomes cloud-only, if its worker is removed, or if the server cannot find the PDF folder any more.
-- **Previous index.** The index before the last remote rebuild stays in `.remote-workers/previous/<index>` inside the index folder. You can delete it.
+- **Previous index.** The index before the last remote rebuild stays in `.remote-workers/previous/<index>` under the index storage root. A later rebuild of the same index replaces that backup.
 - **Disk space.** During a rebuild the server needs free space for about two more copies of the index.
 
 ## Security

@@ -4,6 +4,7 @@
 !browser_security.py
 !convert_folder.py
 !indexing.py
+!search_query.py
 !remote_workers.py
 !remote_worker.py
 !job_coordinator.py

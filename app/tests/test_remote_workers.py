@@ -633,7 +633,7 @@ def test_worker_that_calls_everything_a_duplicate_loses_nothing(remote, tmp_path
         remote.module.add_to_index("test_index", str(index_folder(tmp_path) / name), name)
     original = remote_worker.build_index_document
     monkeypatch.setattr(remote_worker, "build_index_document",
-                        lambda *args, **kwargs: dict(original(*args, **kwargs), id="0" * 64, content=""))
+                        lambda *args, **kwargs: dict(original(*args, **kwargs), id="0" * 64))
     _, client = remote.add_worker()
     assert rebuild(remote, tmp_path, client)["status"] == "done"
     assert "b.pdf" in found_titles(remote, "Beta")
@@ -779,11 +779,17 @@ def test_result_summary_size_limit(tmp_path, monkeypatch):
                                              max_bytes=10_000)
 
 
-def test_hybrid_rebuild_keeps_cloud_documents(remote, tmp_path, monkeypatch):
+@pytest.mark.parametrize("version", [1, 2])
+def test_hybrid_rebuild_keeps_cloud_documents(remote, tmp_path, monkeypatch, version):
     """The cloud documents never disappear, also if the cloud folder is unavailable."""
+    from indexing import create_index_schema, has_search_v2
+    from whoosh import index
+
     module = remote.module
+    index_path = module.get_index_folder_path("test_index")
+    index.create_in(index_path, create_index_schema(version))
     cloud_root = tmp_path / "cloud"
-    write_text_pdf(cloud_root / "reports" / "cloud.pdf", "Wolke gemeinsam")
+    write_text_pdf(cloud_root / "reports" / "cloud.pdf", "Wolke gemeinsam Krankenversicherung")
     write_text_pdf(index_folder(tmp_path) / "local.pdf", "Lokal gemeinsam")
     module.add_to_index("test_index", str(index_folder(tmp_path) / "local.pdf"), "local.pdf")
     module.save_index_config("test_index", {"mode": "hybrid", "cloud": {
@@ -799,6 +805,8 @@ def test_hybrid_rebuild_keeps_cloud_documents(remote, tmp_path, monkeypatch):
     task = rebuild(remote, tmp_path, client)
     assert task["status"] == "done", task
     assert task["result"]["document_count"] == 2
+    assert has_search_v2(module.open_index(index_path).schema)
+    assert found_titles(remote, "Versicherung") == ["cloud.pdf"]
     assert found_titles(remote, "gemeinsam") == ["cloud.pdf", "local.pdf"]
     after = module.load_document_metadata("test_index")["documents"]
     assert {key: entry["file_hash"] for key, entry in after.items()} == \
@@ -1544,3 +1552,39 @@ def test_manifest_is_read_once_per_job(tmp_path):
     assert store.load_manifest(first["id"])[0]["name"] == "one"
     store.finish_job(first["id"], "done")
     assert store._manifest == (None, None)
+
+
+@pytest.mark.parametrize("old_version, expected_error", [
+    (True, "incompatible worker version"),
+    (False, "incompatible index schema"),
+])
+def test_v1_archive_cannot_replace_the_live_index(remote, tmp_path, monkeypatch, old_version, expected_error):
+    import remote_worker
+    from indexing import create_index_schema
+
+    path = index_folder(tmp_path) / "A.007.X.pdf"
+    write_text_pdf(path, "Beleg AB-1-23")
+    remote.module.add_to_index("test_index", str(path), path.name)
+    before = remote.module.open_index(remote.module.get_index_folder_path("test_index")).latest_generation()
+    original_archive = remote_worker.write_index_archive
+    monkeypatch.setattr(remote_worker, "create_index_schema", lambda: create_index_schema(1))
+
+    def archive(index_dir, summary, archive_path):
+        original_archive(index_dir, dict(summary, index_format=1) if old_version else summary, archive_path)
+
+    monkeypatch.setattr(remote_worker, "write_index_archive", archive)
+    _, client = remote.add_worker()
+    task = rebuild(remote, tmp_path, client)
+    assert task["status"] == "failed"
+    assert expected_error in task["message"]
+    assert found_titles(remote, "title:X") == [path.name]
+    ix = remote.module.open_index(remote.module.get_index_folder_path("test_index"))
+    assert ix.latest_generation() == before
+
+
+def test_v1_worker_is_refused_before_claim(remote):
+    from remote_worker import JobCancelled, system_info
+
+    _, client = remote.add_worker()
+    with pytest.raises(JobCancelled):
+        client.request("POST", "/worker/jobs/claim", json=dict(system_info(), index_format=1))

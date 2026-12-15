@@ -10,6 +10,7 @@ tests/**
 !backend/browser_security.py
 !backend/convert_folder.py
 !backend/indexing.py
+!backend/search_query.py
 !backend/remote_workers.py
 !backend/remote_worker.py
 !backend/job_coordinator.py
@@ -31,6 +32,7 @@ tests/**
 !tests/test_integration_backend_api.py
 !tests/test_request_authorization.py
 !tests/test_remote_workers.py
+!tests/test_search_v2.py
 !tests/requirements.txt
 !docker-compose.yml
 !compose.integration.yml
