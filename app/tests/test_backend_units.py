@@ -2744,7 +2744,8 @@ def test_cloud_low_data_preview_cache_uses_hidden_cloud_folder(backend_module, t
     assert len(list(preview_folder.glob("*/*.jpg"))) == 1
 
 
-def test_hybrid_cloud_sync_prefers_identical_cloud_file_over_standalone_copy(backend_module, tmp_path):
+@pytest.mark.parametrize("identical_bytes", [True, False])
+def test_hybrid_cloud_sync_archives_only_a_byte_identical_standalone_copy(backend_module, tmp_path, identical_bytes):
     local_pdf = Path(backend_module.PDF_FOLDER) / "test_index" / "already_indexed.pdf"
     write_text_pdf(local_pdf, "hybrid duplicate unique text")
     backend_module.add_to_index("test_index", str(local_pdf), local_pdf.name)
@@ -2753,6 +2754,9 @@ def test_hybrid_cloud_sync_prefers_identical_cloud_file_over_standalone_copy(bac
     cloud_pdf = cloud_root / "one" / "already_indexed.pdf"
     cloud_pdf.parent.mkdir(parents=True)
     shutil.copy2(local_pdf, cloud_pdf)
+    if not identical_bytes:
+        with cloud_pdf.open("ab") as file:
+            file.write(b"\n% distinct revision\n")
 
     backend_module.save_index_config(
         "test_index",
@@ -2776,6 +2780,10 @@ def test_hybrid_cloud_sync_prefers_identical_cloud_file_over_standalone_copy(bac
 
     assert response.status_code == 200
     assert len(response.json) == 1
+    if not identical_bytes:
+        assert local_pdf.exists()
+        assert response.json[0]["has_versions"]
+        return
     assert response.json[0]["source"] == "cloud"
     assert response.json[0]["path"] == str(cloud_pdf)
     assert not local_pdf.exists()
@@ -4176,7 +4184,7 @@ def test_renamed_pdf_gets_a_new_virtual_path_and_years(backend_module):
 
     (folder / "2024_original.pdf").rename(folder / "renamed.pdf")
     ix, _ = backend_module.create_or_open_index("test_index", check_access=False)
-    document = backend_module.build_index_document(str(folder / "renamed.pdf"), "renamed.pdf")
+    document = backend_module.build_index_document(str(folder / "renamed.pdf"), "renamed.pdf", byte_identity=True)
     writer = ix.writer()
     writer.update_document(**backend_module.index_document_for_schema(ix, document))
     writer.commit()

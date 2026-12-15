@@ -203,7 +203,7 @@ def test_local_rebuild_upgrades_and_retains_cloud_originals(backend_module, tmp_
     pdf = pdf_folder / "A.007.X.pdf"
     write_text_pdf(pdf, "Rechnung AB-1-23")
     module.add_to_index("test_index", str(pdf), pdf.name)
-    doc_id = module.calculate_text_hash(str(pdf))
+    doc_id = module.calculate_file_hash(str(pdf))
     assert search_ids(module, "title:X") == []
     cloud_root = tmp_path / "synthetic-cloud"
     cloud_root.mkdir()
@@ -230,7 +230,7 @@ def test_local_rebuild_upgrades_and_retains_cloud_originals(backend_module, tmp_
     pdf = pdf_folder / "B.008.Y.pdf"
     write_text_pdf(pdf, "Rechnung AB-2-23")
     module.add_to_index("test_index", str(pdf), pdf.name)
-    assert search_ids(module, "title:Y") == [module.calculate_text_hash(str(pdf))]
+    assert search_ids(module, "title:Y") == [module.calculate_file_hash(str(pdf))]
 
 
 def test_incremental_v2_pdf_keeps_the_literal_preview_data(backend_module):
@@ -238,6 +238,7 @@ def test_incremental_v2_pdf_keeps_the_literal_preview_data(backend_module):
     from test_backend_units import BYPASS_HEADERS
 
     module = backend_module
+    create_test_index(module, 2)
     path = Path(module.PDF_FOLDER) / "test_index" / "Z.0009.PDF"
     path.parent.mkdir(parents=True)
     pdf = Canvas(str(path))
@@ -310,7 +311,7 @@ def test_local_repair_backs_up_unreadable_files_and_queues_cloud_sync(
     assert queued == [("test_index", "maintenance_rebuild")]
     assert result["cloud_sync_task_id"] == "cloud-task"
     assert (Path(result["previous_index_backup"]) / broken.name).read_bytes() == b"damaged"
-    assert search_ids(module, "Reparatur") == [module.calculate_text_hash(str(pdf))]
+    assert search_ids(module, "Reparatur") == [module.calculate_file_hash(str(pdf))]
 
 
 def test_remote_recovery_leaves_local_rebuild_in_progress(backend_module):
@@ -318,3 +319,95 @@ def test_remote_recovery_leaves_local_rebuild_in_progress(backend_module):
     staging.mkdir(parents=True)
     backend_module.recover_remote_worker_jobs()
     assert staging.is_dir()
+
+
+def test_v3_byte_identical_uploads_and_blank_pdfs(backend_module):
+    from PyPDF2 import PdfWriter
+
+    module = backend_module
+    ix = create_test_index(module, 3)
+    folder = Path(module.PDF_FOLDER) / "test_index"
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in ("front", "back"):
+        pdf = PdfWriter()
+        pdf.add_blank_page(width=100, height=100)
+        pdf.add_metadata({"/Title": name})
+        with (folder / f"Scan-{name}.pdf").open("wb") as file:
+            pdf.write(file)
+    original = folder / "Scan-front.pdf"
+    copy = folder / "Scan-copy.pdf"
+    copy.write_bytes(original.read_bytes())
+    with ix.writer() as writer:
+        module.add_to_index("test_index", str(original), original.name, ix=ix, writer=writer)
+        with pytest.raises(module.DuplicateDocumentError):
+            module.add_to_index("test_index", str(copy), copy.name, ix=ix, writer=writer)
+        other = folder / "Scan-back.pdf"
+        module.add_to_index("test_index", str(other), other.name, ix=ix, writer=writer)
+    assert set(search_ids(module, "title:scan")) == {
+        module.calculate_file_hash(str(original)), module.calculate_file_hash(str(other)),
+    }
+    assert copy.is_file()
+
+
+def test_v3_groups_before_the_limit_and_paginates_other_files(backend_module):
+    from test_backend_units import BYPASS_HEADERS
+
+    module = backend_module
+    ix = create_test_index(module, 3)
+    write_documents(ix, [
+        document(f"group-{n}", f"Version {n:02d}.pdf", "Gemeinsamer Vertrag")
+        for n in range(60)
+    ] + [document("unique", "Andere Datei.pdf", "Vertrag mit anderem Text")])
+    client = module.app.test_client()
+    params = {"index_name": "test_index", "q": "Vertrag"}
+    response = client.get("/search", query_string=params, headers=BYPASS_HEADERS)
+    assert response.status_code == 200 and len(response.json) == 2
+    group = next(hit for hit in response.json if hit.get("has_versions"))
+    variants = []
+    offset = 0
+    while offset is not None:
+        response = client.get("/search-versions", query_string={
+            "index_name": "test_index", "id": group["id"], "offset": offset,
+        }, headers=BYPASS_HEADERS)
+        assert response.status_code == 200
+        assert len(response.json["versions"]) <= 25
+        variants += response.json["versions"]
+        offset = response.json["next_offset"]
+    assert len(variants) == 59
+    assert {hit["id"] for hit in variants} == {f"group-{n}" for n in range(60)} - {group["id"]}
+
+    # The matched filename stays at the top even when other versions exist.
+    params["q"] = 'title:"version 57"'
+    response = client.get("/search", query_string=params, headers=BYPASS_HEADERS)
+    assert [hit["id"] for hit in response.json] == ["group-57"]
+    assert response.json[0]["has_versions"]
+
+
+def test_v3_groups_spelling_and_typo_matches_across_ranking_tiers(backend_module):
+    ix = create_test_index(backend_module, 3)
+    write_documents(ix, [
+        document("literal", "Mueller.pdf", "Müller Vertrag"),
+        document("same-body", "Zweite.pdf", "Müller Vertrag"),
+        document("different-body", "Dritte.pdf", "Müller Versicherung"),
+    ])
+    hits = search_ids(backend_module, "Mueller")
+    assert hits == ["literal", "different-body"]
+    hits = search_ids(backend_module, "müllr")
+    assert len(hits) == 2 and "different-body" in hits
+
+
+def test_v3_groups_similar_documents(backend_module):
+    from test_backend_units import BYPASS_HEADERS
+
+    ix = create_test_index(backend_module, 3)
+    write_documents(ix, [
+        document("source", "Basis.pdf", "Haftpflicht Rechnung Alpha"),
+        document("variant-a", "Version A.pdf", "Haftpflicht Rechnung Beta"),
+        document("variant-b", "Version B.pdf", "Haftpflicht Rechnung Beta"),
+    ])
+    response = backend_module.app.test_client().get("/similar-documents", query_string={
+        "index_name": "test_index", "id": "source",
+    }, headers=BYPASS_HEADERS)
+    assert response.status_code == 200
+    hit, = response.json["results"]
+    assert hit["id"] in {"variant-a", "variant-b"} and hit["has_versions"]
