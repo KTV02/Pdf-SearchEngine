@@ -190,8 +190,11 @@ def search_years(pages, title):
             else:
                 add(match["year"], match["month"], match["day"])
         for match in _NAMED_DATES.finditer(text):
-            month = (match["month"] or match["first_month"]).lower()
-            add(match["year"], _MONTHS[month], match["day"] or match["last_day"])
+            # IGNORECASE also matches dotless and dotted I in names like April.
+            name = (match["month"] or match["first_month"]).casefold()
+            month = _MONTHS.get(name.replace("ı", "i").replace("i\u0307", "i"))
+            if month is not None:
+                add(match["year"], month, match["day"] or match["last_day"])
     return ",".join(sorted(years))
 
 
