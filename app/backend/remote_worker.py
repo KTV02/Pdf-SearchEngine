@@ -243,7 +243,7 @@ def extract_document(arguments):
     """Runs in a worker process: the text extraction is the expensive part."""
     local_path, title, server_path = arguments
     try:
-        return "ok", build_index_document(local_path, title, indexed_path=server_path)
+        return "ok", build_index_document(local_path, title, indexed_path=server_path, byte_identity=True)
     except Exception as error:
         return "error", str(error) or error.__class__.__name__
 
@@ -288,7 +288,7 @@ def build_index(job, local_paths, index_dir, processes, report):
                 failed.append({"n": entry["n"], "name": entry["name"], "error": value})
             elif value["id"] in seen_ids:
                 # Same rule as the server: the first file with this content wins.
-                failed.append({"n": entry["n"], "name": entry["name"],
+                failed.append({"n": entry["n"], "name": entry["name"], "duplicate_of": value["id"],
                                "error": "Duplicate file detected — error: already indexed"})
             else:
                 seen_ids.add(value["id"])

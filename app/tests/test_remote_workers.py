@@ -422,13 +422,13 @@ def test_worker_process_pool_keeps_the_file_order(remote, tmp_path):
     for number in range(20):
         write_text_pdf(folder / f"doc{number:02d}.pdf", f"Dokument {number}")
     (folder / "broken.pdf").write_bytes(b"not a pdf")
-    write_text_pdf(folder / "zz-copy.pdf", "Dokument 3")
+    (folder / "zz-copy.pdf").write_bytes((folder / "doc03.pdf").read_bytes())
     _, client = remote.add_worker()
     started = remote.start_rebuild()
     run_job(client, claim(client), str(tmp_path / "cache"), processes=2)
     task = remote.wait_for_task(started["task_id"])
     assert task["status"] == "done", task
-    # Of two files with the same text the first one is indexed, like on the server.
+    # Of two byte-identical copies the first one is indexed.
     assert sorted(task["result"]["failed_files"]) == ["broken.pdf", "zz-copy.pdf"]
     assert indexed_titles(remote.module) == [f"doc{number:02d}.pdf" for number in range(20)]
 
@@ -438,7 +438,7 @@ def test_copy_of_a_deleted_file_is_indexed_instead(remote, tmp_path):
 
     folder = tmp_path / "ocr" / "converted" / "test_index"
     write_text_pdf(folder / "a-original.pdf", "Gleicher Text")
-    write_text_pdf(folder / "b-copy.pdf", "Gleicher Text")
+    (folder / "b-copy.pdf").write_bytes((folder / "a-original.pdf").read_bytes())
     _, client = remote.add_worker()
     started = remote.start_rebuild()
     job = claim(client)
@@ -633,7 +633,7 @@ def test_worker_that_calls_everything_a_duplicate_loses_nothing(remote, tmp_path
         remote.module.add_to_index("test_index", str(index_folder(tmp_path) / name), name)
     original = remote_worker.build_index_document
     monkeypatch.setattr(remote_worker, "build_index_document",
-                        lambda *args, **kwargs: dict(original(*args, **kwargs), id="0" * 64))
+                        lambda *args, **kwargs: dict(original(*args, **kwargs), id="0" * 64, file_sha256="0" * 64))
     _, client = remote.add_worker()
     assert rebuild(remote, tmp_path, client)["status"] == "done"
     assert "b.pdf" in found_titles(remote, "Beta")
@@ -809,8 +809,10 @@ def test_hybrid_rebuild_keeps_cloud_documents(remote, tmp_path, monkeypatch, ver
     assert found_titles(remote, "Versicherung") == ["cloud.pdf"]
     assert found_titles(remote, "gemeinsam") == ["cloud.pdf", "local.pdf"]
     after = module.load_document_metadata("test_index")["documents"]
-    assert {key: entry["file_hash"] for key, entry in after.items()} == \
-        {key: entry["file_hash"] for key, entry in before.items()}
+    cloud_id = next(key for key, entry in before.items() if entry["source"] == "cloud")
+    assert after[cloud_id]["file_hash"] == before[cloud_id]["file_hash"]
+    local_id = module.calculate_file_hash(str(index_folder(tmp_path) / "local.pdf"))
+    assert after[local_id]["file_hash"] == local_id
     # The cloud folder gets its own, ordinary task. Its failure is visible there.
     sync = remote.wait_for_task(task["result"]["cloud_sync_task_id"])
     assert sync["status"] == "failed"
@@ -1079,7 +1081,7 @@ def test_uploaded_pdf_cannot_take_the_place_of_a_cloud_document(remote, tmp_path
     write_text_pdf(index_folder(tmp_path) / "local.pdf", "Lokal gemeinsam")
     module.save_index_config("test_index", {"mode": "hybrid", "cloud": {
         "provider": "mounted_folder", "root_path": str(cloud_root), "sync_enabled": False}}, validate=False)
-    local_id = module.build_index_document(str(index_folder(tmp_path) / "local.pdf"), "local.pdf")["id"]
+    local_id = module.calculate_file_hash(str(index_folder(tmp_path) / "local.pdf"))
     # A cloud document with the id of an uploaded PDF.
     monkeypatch.setattr(module, "validate_index_config_for_save", lambda _config: None)
     monkeypatch.setattr(module, "make_cloud_document_id", lambda *_args: local_id)
@@ -1588,3 +1590,52 @@ def test_v1_worker_is_refused_before_claim(remote):
     _, client = remote.add_worker()
     with pytest.raises(JobCancelled):
         client.request("POST", "/worker/jobs/claim", json=dict(system_info(), index_format=1))
+
+
+def test_rebuild_keeps_different_bytes_with_the_same_text_and_reuses_the_cache(remote, tmp_path, monkeypatch):
+    import remote_worker
+    from indexing import FILE_HASH_FIELD
+    from whoosh import index
+
+    module = remote.module
+    folder = index_folder(tmp_path)
+    live_path = module.get_index_folder_path("test_index")
+    index.create_in(live_path, module.create_index_schema(2))
+    original = folder / "a-original.pdf"
+    version = folder / "b-version.pdf"
+    copy = folder / "c-copy.pdf"
+    write_text_pdf(original, "Derselbe Text")
+    version.write_bytes(original.read_bytes() + b"\n% distinct revision\n")
+    copy.write_bytes(original.read_bytes())
+    module.add_to_index("test_index", str(original), original.name)
+    with pytest.raises(module.DuplicateDocumentError):
+        module.add_to_index("test_index", str(version), version.name)
+
+    _, client = remote.add_worker()
+    for attempt in range(2):
+        if attempt:
+            def unexpected_download(*args):
+                pytest.fail("The downloaded PDFs should be reused")
+
+            monkeypatch.setattr(remote_worker, "download_file", unexpected_download)
+        started = remote.start_rebuild()
+        job = claim(client)
+        remote_worker.run_job(client, job, str(tmp_path / "cache"), processes=1)
+        task = remote.wait_for_task(started["task_id"])
+        assert task["status"] == "done", task
+        assert task["result"]["failed_files"] == [copy.name]
+        assert task["result"]["document_count"] == 2
+        if attempt == 0:
+            previous = module.open_index(task["result"]["previous_index_backup"])
+            assert FILE_HASH_FIELD not in previous.schema
+            assert previous.doc_count() == 1
+
+    assert indexed_titles(module) == [original.name, version.name]
+    ix = module.open_index(live_path)
+    with ix.searcher() as searcher:
+        assert {doc["id"] for doc in searcher.documents()} == {
+            module.calculate_file_hash(str(original)), module.calculate_file_hash(str(version)),
+        }
+    hits = remote.app_client.get("/search", query_string={"index_name": "test_index", "q": "derselbe"},
+                                 headers=BYPASS_HEADERS).get_json()
+    assert len(hits) == 1 and hits[0]["has_versions"]

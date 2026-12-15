@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 # remote worker with a different value builds incompatible indexes and is
 # refused by the server. Fields that only the server writes, such as
 # CLOUD_FILE_CHECKSUM_FIELD, do not count: a worker never indexes cloud documents.
-INDEX_FORMAT_VERSION = 2
+INDEX_FORMAT_VERSION = 3
 
 # The MD5 checksum (the one Google Drive reports) of the cloud file that a cloud
 # document was indexed from. It is written in the same commit as the document, so
@@ -46,6 +46,8 @@ TOKEN_PATTERN = (
 )
 RECALL_FIELDS = {"content": "content_recall", "title": "title_recall"}
 PAGE_ENDS_FIELD = "page_ends"
+FILE_HASH_FIELD = "file_sha256"
+TEXT_GROUP_FIELD = "text_group"
 
 
 def create_index_schema(version=INDEX_FORMAT_VERSION):
@@ -57,7 +59,7 @@ def create_index_schema(version=INDEX_FORMAT_VERSION):
         "years": TEXT(stored=True),
         CLOUD_FILE_CHECKSUM_FIELD: STORED(),
     }
-    if version == 2:
+    if version in (2, 3):
         analyzer = RegexTokenizer(TOKEN_PATTERN) | LowercaseFilter()
         for field in RECALL_FIELDS:
             fields[field] = TEXT(stored=True, analyzer=analyzer)
@@ -66,6 +68,9 @@ def create_index_schema(version=INDEX_FORMAT_VERSION):
         fields[PAGE_ENDS_FIELD] = STORED()
     elif version != 1:
         raise ValueError(f"Unknown index format: {version}")
+    if version == 3:
+        fields[FILE_HASH_FIELD] = STORED()
+        fields[TEXT_GROUP_FIELD] = ID(stored=True, sortable=True)
     return Schema(**fields)
 
 
@@ -225,7 +230,15 @@ def index_document_for_schema(ix, document):
 
     title = indexed_title(fields["title"])
     components = set()
-    pages = [join_search_lines(normalize_search_text(page), components) for page in document_pages(document)]
+    raw_pages = list(document_pages(document))
+    if TEXT_GROUP_FIELD in schema:
+        # Empty text gives no evidence that two scans show the same document.
+        text = "\n".join(raw_pages)
+        fields[TEXT_GROUP_FIELD] = ""
+        if text.strip():
+            fields[TEXT_GROUP_FIELD] = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+        fields.setdefault(FILE_HASH_FIELD, "")
+    pages = [join_search_lines(normalize_search_text(page), components) for page in raw_pages]
     content = "\n".join(pages)
     fields.update(
         title=title,
@@ -275,7 +288,7 @@ class IndexUnpickler(pickle.Unpickler):
         if (module, name) == ("_codecs", "encode"):
             return _latin1_bytes
         if (module, name) in (("re", "_compile"), ("collections", "defaultdict"), ("copyreg", "_reconstructor"),
-                              ("copy_reg", "_reconstructor")):
+                              ("copy_reg", "_reconstructor"), ("whoosh.columns", "VarBytesColumn")):
             return super().find_class(module, name)
         if "." not in name and module.startswith(_SAFE_PICKLE_MODULES):
             found = super().find_class(module, name)
@@ -419,12 +432,16 @@ def searchable_title_text(file_title):
     return re.sub(r"[_\W]+", " ", file_title or "", flags=re.UNICODE).strip()
 
 
-def build_index_document(file_path, file_title, indexed_path=None, document_id=None, allow_metadata_only=False):
+def build_index_document(
+    file_path, file_title, indexed_path=None, document_id=None, allow_metadata_only=False,
+    *, byte_identity=False, file_hash=None,
+):
     """
     Extracts searchable fields for a PDF before writing them into Whoosh.
 
-    The document id is the hash of the extracted page texts (`calculate_text_hash`).
-    It is computed from the same extraction, so each PDF is parsed only once.
+    New standalone indexes use the hash of the PDF bytes as the document ID.
+    Legacy indexes use the hash of the extracted page texts. Cloud callers
+    pass their own document ID and the original file hash when indexing OCR.
     """
     all_years = set()
     all_content = []
@@ -482,20 +499,24 @@ def build_index_document(file_path, file_title, indexed_path=None, document_id=N
         offset += 1
     if metadata_only:
         try:
-            content_hash = calculate_file_hash(file_path)
+            content_hash = file_hash or calculate_file_hash(file_path)
         except Exception:
             content_hash = hashlib.sha256(file_title.encode("utf-8", errors="replace")).hexdigest()
     else:
         content_hash = text_hash.hexdigest()
 
+    if byte_identity and not file_hash:
+        file_hash = calculate_file_hash(file_path)
+
     return {
-        "id": document_id or content_hash,
+        "id": document_id or (file_hash if byte_identity else content_hash),
         "title": file_title,
         "path": indexed_path or file_path,
         "content": full_content,
         PAGE_ENDS_FIELD: ",".join(page_ends),
         "years": ",".join(map(str, sorted(all_years))),
         "content_hash": content_hash,
+        FILE_HASH_FIELD: file_hash or "",
     }
 
 

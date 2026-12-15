@@ -552,13 +552,25 @@ def is_whoosh_index_file(name):
     return name.startswith((f"{WHOOSH_INDEX_NAME}_", f"_{WHOOSH_INDEX_NAME}_"))
 
 
+def matching_index_field(actual, expected):
+    # Whoosh compares sortable column instances by identity, even after an
+    # ordinary serialization round trip. Compare their configuration instead.
+    column = actual.column_type
+    expected_column = expected.column_type
+    return (
+        type(actual) is type(expected)
+        and all(getattr(actual, name) == getattr(expected, name)
+                for name in ("analyzer", "format", "scorable", "stored", "unique"))
+        and type(column) is type(expected_column)
+        and (column is None or vars(column) == vars(expected_column))
+    )
+
+
 def read_index_segments(index_dir, schema, *, verify_schema=False):
     """The segments of an index, refusing names that point outside its folder."""
     toc = TOC.read(FileStorage(index_dir), WHOOSH_INDEX_NAME, schema=None if verify_schema else schema)
-    if verify_schema and (toc.schema != schema or any(
-        type(toc.schema[name]) is not type(schema[name])
-        or toc.schema[name].analyzer != schema[name].analyzer
-        for name in schema.names()
+    if verify_schema and (toc.schema.names() != schema.names() or any(
+        not matching_index_field(toc.schema[name], schema[name]) for name in schema.names()
     )):
         raise ValueError("The result uses an incompatible index schema")
     for segment in toc.segments:

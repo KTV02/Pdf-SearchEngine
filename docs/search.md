@@ -1,14 +1,20 @@
 # Search and index formats
 
-Search uses Whoosh and BM25F. Each request returns up to 50 distinct documents. Literal matches come first, with extra weight on filename matches. Alternate spellings and selected German compound components come next, followed by bounded typo and amount variants.
+Search uses Whoosh and BM25F. Keyword search returns up to 50 ranked results. Literal matches come first, with extra weight on filename matches. Alternate spellings and selected German compound components come next, followed by bounded typo and amount variants.
 
-## How format 2 indexes text
+## Identical files and files with the same text
+
+Format 3 uses the SHA-256 hash of the stored PDF bytes to identify standalone copies. A rebuild indexes the first copy and keeps the originals on disk. A hybrid index configured to archive a standalone copy when it finds the same cloud PDF also checks the bytes. Cloud entries keep their path-based IDs so each can still be managed at its source.
+
+Byte-distinct PDFs with the same extracted body text share one result. The highest-ranked match represents the group, so a query for one filename shows that file first. **Show files with the same text** opens the other files, with separate previews, downloads and document actions. Groups load one page of files at a time. Blank text does not create a group.
+
+## How formats 2 and 3 index text
 
 - It lowercases Unicode text and keeps single letters, single digits, leading zeros and ordinary words such as `the` and `und`. Underscores, hyphens and most punctuation separate tokens. Dotted dates and decimals stay together. For example, `title:"archive 0007 x"` finds `Archive.0007_X.PDF`. The searchable title omits the final PDF extension. You can include it when typing the filename.
 - The search projection composes Unicode, expands presentation ligatures such as `ﬃ`, removes soft hyphens and handles common invisible spacing marks. It joins a line-break hyphen when the next lowercase fragment is a recognized continuation, as in `Versiche-` followed by `rung`. The original fragments remain available to plain word searches. New extractions record page boundaries so this rule only joins within a page. Older stored text can lack those boundaries.
 - Sparse indexed fields cover German spellings such as `Müller` and `Mueller`, `Straße` and `Strasse`, and `Beiträge` and `Beitraege` in either direction. A literal spelling ranks first. The same fields contain components of specific compounds, so `Versicherung` can find `Krankenversicherung`, `Haftpflichtversicherung` and `Versicherungsbeitrag`. To add a compound, register the complete form and its components in `_COMPOUND_TERMS` in [indexing.py](../app/backend/indexing.py) and test the literal match, the compound match and a similar word that should be excluded.
 - `years:2024` matches an extracted year, alone or with words such as `Versicherung years:2024`. Format 2 recognizes standalone years and retains recent filename conventions such as `RE2024` and `Steuer.22`. In body text it uses calendar-valid dates, including ISO and English and German month names. A document can match several years. The year constraint adds no recency bonus.
-- Document IDs, cloud checksums and stored titles and text come from the originals. Preview page selection continues to look for literal text in the PDF, so a spelling variant or compound result may have no directly matching preview page.
+- Stored titles, text and cloud checksums come from the originals. Preview page selection continues to look for literal text in the PDF, so a spelling variant or compound result may have no directly matching preview page.
 
 ## Query examples and limits
 
@@ -26,17 +32,17 @@ Spelling, compound and typo expansion applies to up to six implicit AND clauses,
 
 ## Rebuild and rollback
 
-Upgrading the image leaves existing indexes in their current format. The backend reads and writes each one with its own schema. Newly created indexes use format 2. Use **Rebuild** on the server to upgrade an existing index, or **Rebuild on worker** with a matching worker image. **Optimize** keeps the existing format. See [Remote index workers](remote-workers.md).
+Upgrading the image leaves existing indexes in their current format. The backend reads and writes each one with its own schema. Newly created indexes use format 3. Use **Rebuild** on the server to upgrade an existing index, or **Rebuild on worker** with a matching worker image. The rebuild adds any byte-distinct variants still present in the PDF folder and gives standalone documents byte-based IDs. **Optimize** keeps the existing format. See [Remote index workers](remote-workers.md).
 
 Start with a backup and one index. For a local rebuild, allow space for two additional index copies for staging and backup if hard links are unavailable. Check document counts, representative searches, and latency and memory on your hardware before moving to the rest. A rebuild publishes one Whoosh generation and stores the previous folder under `.remote-workers/previous/<index>` in the index storage root. It reconstructs cloud entries from stored text and keeps their IDs and checksums. A normal cloud sync can apply subsequent changes independently.
 
 If an index is unreadable, use **Rebuild** on the server. It backs up the damaged files and recreates the index from local PDFs. An upload-enabled index needs a nonempty source folder for this repair. Cloud documents reappear after the queued cloud sync succeeds. Check the task result for `repaired_unreadable_index` and `cloud_sync_task_id`. Keep a separate known-good backup because each rebuild replaces the previous automatic backup.
 
-For a rollback, stop the application and workers and keep a copy of the current data. Restore a matching pre-rebuild index and metadata backup before using an older release. An older image may be able to open a format-2 Whoosh index, but it does not apply the corresponding field preparation and query rules. Its writes to a format-2 index can lead to missing matches. A restored index reflects its snapshot, so reconcile any uploads or cloud changes made after that snapshot.
+For a rollback, stop the application and workers and keep a copy of the current data. Restore a matching pre-rebuild index and metadata backup before using an older release. Older images can write incompatible document IDs or search fields into newer indexes. A restored index reflects its snapshot, so reconcile any uploads or cloud changes made after that snapshot.
 
 ## Reproduce the benchmark
 
-From the repository root, build the test image, then run the benchmark with networking disabled. Both index formats use the same synthetic extracted texts and the current backend's production writer projection and query policy. The script measures index creation and warm search including opening a searcher and reading result IDs. PDF extraction, HTTP and the metadata response are outside the timed interval. Each format runs in a separate process and removes its temporary index when done.
+From the repository root, build the test image, then run the benchmark with networking disabled. The format 1 and format 2 benchmark uses the same synthetic extracted texts and the current backend's writer projection and query policy. The script measures index creation and warm search including opening a searcher and reading result IDs. PDF extraction, HTTP and the metadata response are outside the timed interval. Each format runs in a separate process and removes its temporary index when done.
 
 ```sh
 docker build --tag pdfsearch-tests --file app/tests/Dockerfile.test app

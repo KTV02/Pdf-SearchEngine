@@ -282,6 +282,17 @@ li p {
     color: #666;
 }
 
+.result-version {
+    border-left: 3px solid #d7e6f7;
+    margin-top: 16px;
+    padding-left: 12px;
+}
+
+.result-versions-toggle,
+.result-versions-more {
+    margin-top: 12px;
+}
+
 .folder-view {
     display: grid;
     gap: 12px;

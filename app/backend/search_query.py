@@ -6,17 +6,17 @@ from collections import OrderedDict
 from copy import copy
 from itertools import islice
 
-from whoosh.collectors import TimeLimit, TimeLimitCollector
+from whoosh.collectors import CollapseCollector, TimeLimit, TimeLimitCollector, WrappingCollector
 from whoosh.matching.wrappers import FilterMatcher
 from whoosh.fields import Schema
 from whoosh.qparser import QueryParser
 from whoosh.qparser.plugins import MultifieldPlugin, PhrasePlugin
-from whoosh.query import And, ConstantScoreQuery, NullQuery, Or, Phrase, Term
+from whoosh.query import And, AndNot, ConstantScoreQuery, NullQuery, Or, Phrase, Term
 from whoosh.query.wrappers import WrappingQuery
 from whoosh.support.levenshtein import distance
 
 from indexing import (
-    PAGE_ENDS_FIELD, RECALL_FIELDS, document_pages, german_spelling, has_search_v2,
+    FILE_HASH_FIELD, PAGE_ENDS_FIELD, RECALL_FIELDS, TEXT_GROUP_FIELD, document_pages, german_spelling, has_search_v2,
     indexed_title, join_search_lines, normalize_search_text,
 )
 
@@ -360,7 +360,7 @@ def build_search_query_parser(schema, exact_long_numbers):
     # The internal recall fields have no public field syntax.
     public_schema = Schema(**{
         name: schema[name] for name in schema.names()
-        if name != PAGE_ENDS_FIELD and name not in RECALL_FIELDS.values()
+        if name not in (PAGE_ENDS_FIELD, FILE_HASH_FIELD, TEXT_GROUP_FIELD) and name not in RECALL_FIELDS.values()
     })
     parser = PhraseMultitokenQueryParser(
         None, public_schema, search_v2=has_search_v2(schema), exact_long_numbers=exact_long_numbers,
@@ -516,18 +516,46 @@ def expansion_query(filters, literal_and_recall, alternatives):
     return And([*(StreamingOr(queries) for queries in literal_and_recall), *filters, expanded]).normalize()
 
 
-def search_documents(searcher, query_str):
+class DeadlineCollector(WrappingCollector):
+    """Check time while Whoosh collapses matches into groups."""
+
+    def __init__(self, child, deadline):
+        super().__init__(child)
+        self.deadline = deadline
+
+    def matches(self):
+        for docnum in self.child.matches():
+            if time.monotonic() >= self.deadline:
+                raise TimeLimit
+            yield docnum
+
+
+def search_documents(searcher, query_str, *, group_versions=False):
     """Yield ranked hits without reading stored text for ordinary candidates."""
     search_v2 = has_search_v2(searcher.schema)
     if search_v2:
         query_str = join_search_lines(normalize_search_text(query_str), set())
     long_number = query_has_long_number(query_str)
     parser = build_search_query_parser(searcher.schema, exact_long_numbers=long_number)
+    collapse = TEXT_GROUP_FIELD if group_versions and TEXT_GROUP_FIELD in searcher.schema else None
+    exclusions = []
+
+    def exclude_earlier_groups(query):
+        return AndNot(query, Or(list(exclusions))) if exclusions else query
 
     seen = set()
-    for hit in searcher.search(parser.parse(query_str), limit=RESULT_LIMIT):
-        seen.add(hit.docnum)
-        yield hit
+
+    def record(hits):
+        for hit in hits:
+            if hit.docnum in seen:
+                continue
+            seen.add(hit.docnum)
+            if collapse:
+                group = hit.get(collapse)
+                exclusions.append(Term(collapse, group) if group else Term("id", hit["id"]))
+            yield hit
+
+    yield from record(searcher.search(parser.parse(query_str), limit=RESULT_LIMIT, collapse=collapse))
     if len(seen) == RESULT_LIMIT or long_number:
         return
 
@@ -550,9 +578,10 @@ def search_documents(searcher, query_str):
     combined = [main + alt for main, alt in zip(literal, recall)]
     normalized = expansion_query(filters, combined, recall)
     if normalized is not NullQuery:
-        for hit in searcher.search(normalized, mask=set(seen), limit=RESULT_LIMIT - len(seen)):
-            seen.add(hit.docnum)
-            yield hit
+        yield from record(searcher.search(
+            exclude_earlier_groups(normalized), mask=None if collapse else set(seen),
+            limit=RESULT_LIMIT - len(seen), collapse=collapse,
+        ))
     if len(seen) >= RESULT_LIMIT:
         return
 
@@ -572,21 +601,25 @@ def search_documents(searcher, query_str):
     if typo_query is NullQuery:
         return
 
-    # TimeLimitCollector bypasses the mask installed by its child. Allow one
-    # slot for each earlier hit and skip those hits when yielding results.
-    collector = TimeLimitCollector(
-        searcher.collector(limit=RESULT_LIMIT),
-        timelimit=max(0.0, deadline - time.monotonic()),
-        use_alarm=False,
-    )
+    if collapse:
+        # Whoosh's time-limit wrapper collects directly and would bypass
+        # collapsing. Check the deadline in the collector's match iterator.
+        collector = CollapseCollector(
+            DeadlineCollector(searcher.collector(limit=RESULT_LIMIT - len(seen)), deadline), collapse,
+        )
+    else:
+        # Allow one slot per earlier hit and skip those when yielding results.
+        collector = TimeLimitCollector(
+            searcher.collector(limit=RESULT_LIMIT),
+            timelimit=max(0.0, deadline - time.monotonic()),
+            use_alarm=False,
+        )
     try:
-        searcher.search_with_collector(typo_query, collector)
+        searcher.search_with_collector(exclude_earlier_groups(typo_query), collector)
     except TimeLimit:
         collector.finish()
         logger.info("Typo search stopped after the time limit.")
-    for hit in collector.results():
-        if hit.docnum not in seen:
-            seen.add(hit.docnum)
-            yield hit
-            if len(seen) == RESULT_LIMIT:
-                return
+    for hit in record(collector.results()):
+        yield hit
+        if len(seen) == RESULT_LIMIT:
+            return

@@ -2,7 +2,7 @@
 from flask import Flask, request, jsonify, send_file, Response, send_from_directory, stream_with_context,g
 from whoosh import index
 from whoosh.fields import Schema, TEXT, ID
-from whoosh.query import And, ConstantScoreQuery, Or, Phrase, Term
+from whoosh.query import And, AndNot, ConstantScoreQuery, Or, Phrase, Term
 from whoosh.reading import TermNotFound
 from whoosh.analysis import StemmingAnalyzer
 from PyPDF2 import PdfReader, PdfWriter
@@ -23,9 +23,11 @@ from remote_workers import (
 )
 from indexing import (
     CLOUD_FILE_CHECKSUM_FIELD,
+    FILE_HASH_FIELD,
     INDEX_FORMAT_VERSION,
     PDF_MISSING_PAGES_MESSAGE,
     PAGE_ENDS_FIELD,
+    TEXT_GROUP_FIELD,
     build_index_document,
     calculate_file_hash,
     calculate_file_md5,
@@ -3946,8 +3948,8 @@ def infer_metadata_from_index_document(index_name, index_document, *, hash_file=
         source = "cloud"
         cloud_relative_path = normalize_virtual_path(os.path.relpath(path_value, cloud_root))
 
-    file_hash = ""
-    if hash_file and path_value and os.path.exists(path_value):
+    file_hash = index_document.get(FILE_HASH_FIELD) or ""
+    if not file_hash and hash_file and path_value and os.path.exists(path_value):
         try:
             file_hash = calculate_file_hash(path_value)
         except Exception:
@@ -6069,35 +6071,46 @@ def add_to_index(
     update_metadata=True,
 ):
     """
-    Adds the content of a file to the search index using the content hash as the unique identifier.
+    Add a PDF using the identity rule of the open index.
     Accepts optional shared `ix` and `writer` for batching.
     """
-    should_commit = False
-
-    if ix is None or writer is None:
-        ix, index_name = create_or_open_index(index_name,check_access=False)
-        writer = ix.writer()
-        should_commit = True
-
+    should_commit = ix is None or writer is None
+    if should_commit:
+        ix, index_name = create_or_open_index(index_name, check_access=False)
     index_document = build_index_document(
         file_path,
         file_title,
         indexed_path=indexed_path,
         document_id=document_id,
+        byte_identity=FILE_HASH_FIELD in ix.schema,
+        file_hash=file_hash,
     )
 
-    with ix.searcher() as searcher:
-        if searcher.document(id=index_document["id"]) and not allow_existing_id:
-            logger.warning(f"Duplicate file detected in index {index_name}: {file_path}. Saving but not indexing")
-            raise DuplicateDocumentError("Duplicate file detected — error: already indexed")
-
     prepared = index_document_for_schema(ix, index_document)
-    writer.update_document(**prepared)
+    if should_commit:
+        writer = ix.writer()
+    doc_id = index_document["id"]
+    try:
+        # Readers cannot see documents added earlier in a shared batch.
+        pending_ids = getattr(writer, "_pdfsearch_pending_ids", None)
+        if pending_ids is None:
+            pending_ids = writer._pdfsearch_pending_ids = set()
+        with ix.searcher() as searcher:
+            if not allow_existing_id and (doc_id in pending_ids or searcher.document_number(id=doc_id) is not None):
+                logger.warning(f"Duplicate file detected in index {index_name}: {file_path}. Saving but not indexing")
+                raise DuplicateDocumentError("Duplicate file detected — error: already indexed")
+
+        writer.update_document(**prepared)
+        pending_ids.add(doc_id)
+        if should_commit:
+            writer.commit()
+    except Exception:
+        if should_commit and not writer.is_closed:
+            writer.cancel()
+        raise
+
     index_document["years"] = prepared["years"]
     logger.info(f"Indexed document {file_title} with ID {index_document['id']}.")
-
-    if should_commit:
-        writer.commit()
 
     if update_metadata:
         upsert_document_metadata(
@@ -6109,7 +6122,7 @@ def add_to_index(
                 cloud_relative_path=cloud_relative_path,
                 virtual_path=virtual_path,
                 content_hash=index_document.get("content_hash"),
-                file_hash=file_hash,
+                file_hash=index_document[FILE_HASH_FIELD],
                 file_info_path=indexed_path or file_path,
             ),
         )
@@ -6532,6 +6545,7 @@ def process_append_document(index_name, doc_id, append_file_path, append_filenam
                 target_title,
                 indexed_path=target_path,
                 document_id=doc_id if target_metadata.get("source") == "cloud" else None,
+                byte_identity=FILE_HASH_FIELD in ix.schema,
             )
             if target_metadata.get("source") == "cloud":
                 replacement_document[CLOUD_FILE_CHECKSUM_FIELD] = calculate_file_md5(final_merged_path)
@@ -6584,7 +6598,7 @@ def process_append_document(index_name, doc_id, append_file_path, append_filenam
         cloud_relative_path = target_metadata.get("cloud_relative_path") or ""
         virtual_path = target_metadata.get("virtual_path") or ""
         try:
-            replacement_file_hash = calculate_file_hash(target_path)
+            replacement_file_hash = replacement_document[FILE_HASH_FIELD] or calculate_file_hash(target_path)
         except Exception:
             replacement_file_hash = target_metadata.get("file_hash") or ""
         upsert_document_metadata(
@@ -7340,14 +7354,16 @@ def archive_replaced_standalone_file(index_name, file_path, reason):
     return target_path
 
 
-def find_standalone_duplicate_metadata(metadata_documents, content_hash=None, file_hash=None):
+def find_standalone_duplicate_metadata(metadata_documents, file_hash):
     for document in metadata_documents.values():
-        if document.get("source") != "standalone":
+        if document.get("source") != "standalone" or document.get("file_hash") != file_hash:
             continue
-        if file_hash and document.get("file_hash") == file_hash:
-            return document
-        if content_hash and document.get("content_hash") == content_hash:
-            return document
+        # A standalone file can have changed on disk since it was indexed.
+        try:
+            if calculate_file_hash(document["path"]) == file_hash:
+                return document
+        except OSError:
+            continue
     return None
 
 
@@ -7569,16 +7585,16 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                     indexed_path=file_path,
                     document_id=document_id,
                     allow_metadata_only=True,
+                    byte_identity=FILE_HASH_FIELD in ix.schema,
+                    file_hash=file_hash,
                 )
                 # Of the file as it is in the cloud, also if an OCR copy was indexed.
                 index_document[CLOUD_FILE_CHECKSUM_FIELD] = calculate_file_md5(file_path)
 
-                standalone_duplicate = find_standalone_duplicate_metadata(
-                    metadata_documents,
-                    content_hash=index_document.get("content_hash"),
-                    file_hash=file_hash,
-                )
-                if standalone_duplicate and config["cloud"].get("delete_standalone_duplicates"):
+                standalone_duplicate = None
+                if config["cloud"].get("delete_standalone_duplicates"):
+                    standalone_duplicate = find_standalone_duplicate_metadata(metadata_documents, file_hash)
+                if standalone_duplicate:
                     delete_index_document(ix, ensure_writer(), standalone_duplicate.get("id"))
                     archived_path = archive_replaced_standalone_file(
                         index_name,
@@ -9191,7 +9207,7 @@ def format_search_hit(hit, index_name=None, metadata_documents=None):
     return {
         "title": hit["title"],
         "path": hit["path"],
-        "score": hit.score,
+        "score": getattr(hit, "score", None),
         "years": years.split(',') if years else [],
         "id": hit["id"],
         "source": metadata.get("source", "standalone"),
@@ -9201,6 +9217,14 @@ def format_search_hit(hit, index_name=None, metadata_documents=None):
         "indexed_at": metadata.get("indexed_at"),
         "cloud_relative_path": metadata.get("cloud_relative_path") or "",
     }
+
+
+def format_ranked_hit(searcher, hit, index_name, metadata_documents):
+    result = format_search_hit(hit, index_name, metadata_documents)
+    if hit.get(TEXT_GROUP_FIELD):
+        postings = searcher.postings(TEXT_GROUP_FIELD, hit[TEXT_GROUP_FIELD])
+        result["has_versions"] = len(list(islice(postings.all_ids(), 2))) == 2
+    return result
 
 
 def find_similar_documents(ix, source_content, exclude_id=None, limit=10, index_name=None):
@@ -9238,14 +9262,11 @@ def find_similar_documents(ix, source_content, exclude_id=None, limit=10, index_
             for field_name in ("content", "title")
         ])
 
-        search_limit = limit + 1 if exclude_id else limit
-        hits = searcher.search(combined_query, limit=search_limit)
-        for hit in hits:
-            if exclude_id and hit.get("id") == exclude_id:
-                continue
-            results.append(format_search_hit(hit, index_name=index_name, metadata_documents=metadata_documents))
-            if len(results) >= limit:
-                break
+        if exclude_id:
+            combined_query = AndNot(combined_query, Term("id", exclude_id))
+        collapse = TEXT_GROUP_FIELD if TEXT_GROUP_FIELD in ix.schema else None
+        hits = searcher.search(combined_query, limit=limit, collapse=collapse)
+        results = [format_ranked_hit(searcher, hit, index_name, metadata_documents) for hit in hits]
 
     return [label for label, _ in similarity_terms], results
 
@@ -9390,7 +9411,7 @@ def rebuild_local_index(index_name, task_id, index_path, config):
     has_index_files = any(is_whoosh_index_file(name) for name in os.listdir(index_path))
     live = open_live_index(index_name, config) if has_index_files else None
     repairing = has_index_files and live is None
-    migrating = live is not None and not has_search_v2(live.searcher.schema)
+    migrating = live is not None and FILE_HASH_FIELD not in live.searcher.schema
     rebuilt = []
     failed = []
     durations = []
@@ -9417,7 +9438,7 @@ def rebuild_local_index(index_name, task_id, index_path, config):
                     started_at = time.monotonic()
                     name = entry["name"]
                     try:
-                        document = build_index_document(path, name)
+                        document = build_index_document(path, name, byte_identity=True)
                     except Exception as error:
                         if repairing:
                             raise RuntimeError(f"Cannot repair the index because {name} is unreadable") from error
@@ -9688,8 +9709,8 @@ def search():
         metadata = read_document_metadata_entries(index_name)
         with ix.searcher() as searcher:
             results = [
-                format_search_hit(hit, index_name=index_name, metadata_documents=metadata)
-                for hit in search_documents(searcher, query_str)
+                format_ranked_hit(searcher, hit, index_name, metadata)
+                for hit in search_documents(searcher, query_str, group_versions=True)
             ]
         return jsonify(results)
 
@@ -9702,6 +9723,46 @@ def search():
     except Exception as e:
         logger.error(f"Error in /search: {e}", exc_info=True)
         return jsonify({"error": f"Internal server error: {e}"}), 500
+
+
+@app.route('/search-versions', methods=['GET'])
+def search_versions():
+    """Return a page of other files with the same extracted text."""
+    doc_id = request.args.get("id", "").strip()
+    offset = max(0, request.args.get("offset", default=0, type=int))
+    if not doc_id:
+        return jsonify({"error": "Missing required parameter: id"}), 400
+
+    try:
+        ix, index_name = create_or_open_index(request.args.get("index_name"))
+        with ix.searcher() as searcher:
+            docnum = searcher.document_number(id=doc_id)
+            if docnum is None:
+                return jsonify({"error": "Document not found"}), 404
+            group = searcher.stored_fields(docnum).get(TEXT_GROUP_FIELD)
+            if not group or offset >= searcher.doc_frequency(TEXT_GROUP_FIELD, group):
+                return jsonify({"versions": [], "next_offset": None})
+
+            page_size = 25
+            postings = searcher.postings(TEXT_GROUP_FIELD, group)
+            members = (number for number in postings.all_ids() if number != docnum)
+            page = list(islice(members, offset, offset + page_size + 1))
+            metadata = read_document_metadata_entries(index_name) if page else {}
+            versions = [
+                format_search_hit(searcher.stored_fields(number), index_name, metadata)
+                for number in page[:page_size]
+            ]
+            return jsonify({
+                "versions": versions,
+                "next_offset": offset + page_size if len(page) > page_size else None,
+            })
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception:
+        logger.exception("Could not read the document versions")
+        return jsonify({"error": "Could not read the document versions"}), 500
 
 
 @app.route('/similar-documents', methods=['GET'])
@@ -10761,7 +10822,7 @@ def validate_remote_index(index_dir, summary, job, manifest):
         # Each file once, so the result cannot have more documents than the job.
         name = files.pop(document.get("file"), None) if isinstance(document, dict) else None
         doc_id = document.get("id") if name else None
-        # The id of an uploaded PDF is the hash of its text. Cloud documents have other ids.
+        # The id of an uploaded PDF is the hash of its bytes. Cloud documents have other ids.
         if not name or not isinstance(doc_id, str) or not re.fullmatch(r"[0-9a-f]{64}", doc_id) or doc_id in expected:
             raise ValueError("The result summary lists unexpected documents")
         expected[doc_id] = (name, os.path.join(pdf_folder, name))
@@ -10778,6 +10839,7 @@ def validate_remote_index(index_dir, summary, job, manifest):
             stored = reader.stored_fields(docnum)
             if (set(stored) != required_fields
                     or any(not isinstance(value, str) for value in stored.values())
+                    or stored[FILE_HASH_FIELD] != stored["id"]
                     or expected.get(stored["id"]) != (stored["title"], stored["path"])):
                 raise ValueError("The result index does not match its summary")
             previous = -1
@@ -10833,14 +10895,16 @@ def apply_remote_changes(ix, job, manifest, summary, config):
             raise RuntimeError("The current index cannot be read, so its cloud documents cannot be kept. "
                                "Rebuild it on the server")
 
-        # The worker skips a file with the same text as an earlier one. Check that
+        # The worker skips a file with the same bytes as an earlier one. Check that
         # here if the file has its own document now, or if the earlier one is gone.
         check_all = live is None or any(entry["n"] in ids_by_file for entry in removed)
         duplicates = {}
         names = {entry["n"]: entry["name"] for entry in manifest}
+        indexed_ids = set(ids_by_file.values())
         for item in summary.get("failed") or []:
             name = names.get(item.get("n")) if isinstance(item, dict) else None
-            if (name and "already indexed" in str(item.get("error")) and not check_all
+            duplicate_of = item.get("duplicate_of") if name else None
+            if (name and isinstance(duplicate_of, str) and duplicate_of in indexed_ids and not check_all
                     and os.path.join(pdf_folder, name) not in live.uploads):
                 duplicates[item["n"]] = {"file": name, "error": str(item["error"])}
         added = [entry for name, entry in current.items()
@@ -10880,7 +10944,7 @@ def apply_remote_changes(ix, job, manifest, summary, config):
             for entry in added:
                 path = os.path.join(pdf_folder, entry["name"])
                 try:
-                    document = build_index_document(path, entry["name"])
+                    document = build_index_document(path, entry["name"], byte_identity=True)
                 except Exception as error:
                     if live is None:
                         raise RuntimeError(f"Neither {entry['name']} nor the current index can be read, so its "

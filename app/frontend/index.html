@@ -279,49 +279,68 @@
             </div>
 
             <ul>
-                <li v-for="(result, index) in results" :key="result.path">
-                    <h3>{{ result.title }}</h3>
-                    <p v-if="searchMode === 'similar'">Similarity Score: {{ result.score.toFixed(2) }}</p>
-                    <p v-else>Relevance Score: {{ result.score.toFixed(2) }}</p>
+                <li v-for="group in results" :key="group.id || group.path">
+                    <div v-for="result in group.versionsExpanded ? [group].concat(group.versions) : [group]"
+                         :key="result.id || result.path" :class="{ 'result-version': result !== group }">
+                        <h3>{{ result.title }}</h3>
+                        <p v-if="searchMode === 'similar' && result.score != null">Similarity Score: {{ result.score.toFixed(2) }}</p>
+                        <p v-else-if="result.score != null">Relevance Score: {{ result.score.toFixed(2) }}</p>
 
-                    <!-- Display extracted years -->
-                    <p v-if="result.years.length > 0">Years: {{ result.years.join(', ') }}</p>
-                    <p v-else>No dates found</p>
-                    <p class="result-meta">
-                        {{ formatSource(result.source) }} - {{ result.virtual_path }}
-                        <span v-if="result.size"> - {{ formatBytes(result.size) }}</span>
-                        <span v-if="result.modified_at"> - Changed {{ formatTime(result.modified_at) }}</span>
-                    </p>
+                        <!-- Display extracted years -->
+                        <p v-if="result.years.length > 0">Years: {{ result.years.join(', ') }}</p>
+                        <p v-else>No dates found</p>
+                        <p class="result-meta">
+                            {{ formatSource(result.source) }} - {{ result.virtual_path }}
+                            <span v-if="result.size"> - {{ formatBytes(result.size) }}</span>
+                            <span v-if="result.modified_at"> - Changed {{ formatTime(result.modified_at) }}</span>
+                        </p>
 
-                    <div class="result-actions">
-                        <button @click="previewPage(result)">Preview Page</button>
-                        <button @click="previewPdf(result)">Preview PDF</button>
-                        <button @click="download(result)">Download PDF</button>
-                        <button @click="showSimilar(result)">Show Similar</button>
-                        <button @click="toggleAppendControl(result)">
-                            {{ isAppendControlVisible(result) ? 'Hide Append' : 'Append PDF' }}
-                        </button>
-                        <button @click="deleteDocument(result)">Delete</button>
-                    </div>
-                    <div v-if="isAppendControlVisible(result)" class="append-control">
-                        <input type="file" accept=".pdf" @change="handleAppendFileUpload(result, $event)" :disabled="loading">
-                        <button @click="appendDocument(result)" :disabled="loading">Append</button>
-                        <button @click="cancelAppendControl(result)" :disabled="loading">Cancel</button>
-                    </div>
-
-                    <!-- Conditionally render the preview -->
-                    <div v-if="result.previewVisible">
-                        <h4 v-if="result.previewMode === 'pdf'">PDF Preview</h4>
-                        <h4 v-else>Page Preview</h4>
-                        <iframe :src="result.previewUrl" width="100%" height="500px"></iframe>
-
-                        <!-- Add page selection and download -->
-                        <div v-if="result.previewMode === 'pdf'">
-                            <h4>Select Pages to Download</h4>
-                            <input v-model="result.selectedPages" placeholder="Enter page numbers (e.g., 1,2,5)" />
-                            <button @click="downloadSelectedPages(result)">Download Selected Pages</button>
+                        <div class="result-actions">
+                            <button @click="previewPage(result)">Preview Page</button>
+                            <button @click="previewPdf(result)">Preview PDF</button>
+                            <button @click="download(result)">Download PDF</button>
+                            <button @click="showSimilar(result)">Show Similar</button>
+                            <button @click="toggleAppendControl(result)">
+                                {{ isAppendControlVisible(result) ? 'Hide Append' : 'Append PDF' }}
+                            </button>
+                            <button @click="deleteDocument(result)">Delete</button>
                         </div>
+                        <div v-if="isAppendControlVisible(result)" class="append-control">
+                            <input type="file" accept=".pdf" @change="handleAppendFileUpload(result, $event)" :disabled="loading">
+                            <button @click="appendDocument(result)" :disabled="loading">Append</button>
+                            <button @click="cancelAppendControl(result)" :disabled="loading">Cancel</button>
+                        </div>
+
+                        <!-- Conditionally render the preview -->
+                        <div v-if="result.previewVisible">
+                            <h4 v-if="result.previewMode === 'pdf'">PDF Preview</h4>
+                            <h4 v-else>Page Preview</h4>
+                            <iframe :src="result.previewUrl" width="100%" height="500px"></iframe>
+
+                            <!-- Add page selection and download -->
+                            <div v-if="result.previewMode === 'pdf'">
+                                <h4>Select Pages to Download</h4>
+                                <input v-model="result.selectedPages" placeholder="Enter page numbers (e.g., 1,2,5)" />
+                                <button @click="downloadSelectedPages(result)">Download Selected Pages</button>
+                            </div>
+                        </div>
+                        <button v-if="result === group && group.has_versions" class="result-versions-toggle"
+                                :aria-expanded="group.versionsExpanded ? 'true' : 'false'"
+                                @click="toggleSearchVersions(group)">
+                            {{ group.versionsExpanded ? 'Hide files with the same text' : 'Show files with the same text' }}
+                        </button>
                     </div>
+                    <template v-if="group.versionsExpanded">
+                        <p v-if="group.versionsLoading" role="status">Loading files with the same text…</p>
+                        <p v-if="group.versionsError" role="alert">{{ group.versionsError }}</p>
+                        <p v-if="!group.versionsLoading && !group.versionsError && group.versionsNextOffset === null && group.versions.length === 0">
+                            No other files with the same text.
+                        </p>
+                        <button v-if="!group.versionsLoading && group.versionsNextOffset !== null"
+                                class="result-versions-more" @click="loadSearchVersions(group)">
+                            {{ group.versionsError ? 'Retry' : 'Show more files' }}
+                        </button>
+                    </template>
                 </li>
             </ul>
 

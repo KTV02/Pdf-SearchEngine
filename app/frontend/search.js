@@ -46,8 +46,42 @@ const SearchManager = {
                 previewVisible: false,
                 previewMode: '',
                 previewPageNumber: null,
-                selectedPages: ''
+                selectedPages: '',
+                versions: [],
+                versionsExpanded: false,
+                versionsLoading: false,
+                versionsError: '',
+                versionsNextOffset: 0
             };
+        },
+        toggleSearchVersions(result) {
+            result.versionsExpanded = !result.versionsExpanded;
+            if (!result.versionsExpanded) {
+                if (result.versions.some(version => version.previewVisible || this.hitPageRequest?.result === version)) {
+                    this.closeSearchPreviews();
+                }
+                return;
+            }
+            if (result.versions.length === 0) this.loadSearchVersions(result);
+        },
+        async loadSearchVersions(result) {
+            if (result.versionsLoading || result.versionsNextOffset === null) return;
+            result.versionsLoading = true;
+            result.versionsError = '';
+            try {
+                const { data } = await api.get('/search-versions', {
+                    params: { index_name: this.selectedIndex, id: result.id, offset: result.versionsNextOffset }
+                });
+                result.versions.push(...data.versions.map(version => this.normalizeResult(version)));
+                result.versionsNextOffset = data.next_offset;
+            } catch (error) {
+                result.versionsError = error.response?.data?.error || 'Could not load files with the same text.';
+            } finally {
+                result.versionsLoading = false;
+            }
+        },
+        searchResultsWithVersions() {
+            return this.results.flatMap(result => [result, ...(result.versions || [])]);
         },
         buildPreviewUrl(result, page) {
             const params = new URLSearchParams({
@@ -64,7 +98,7 @@ const SearchManager = {
             return `${api.defaults.baseURL}/preview?${params.toString()}`;
         },
         refreshVisiblePreviews() {
-            this.results.forEach(result => {
+            this.searchResultsWithVersions().forEach(result => {
                 if (!result.previewVisible) return;
 
                 if (result.previewMode === 'pdf') {
@@ -77,7 +111,7 @@ const SearchManager = {
         closeSearchPreviews() {
             this.hitPageRequest?.abort();
             this.hitPageRequest = null;
-            this.results.forEach(result => { result.previewVisible = false; });
+            this.searchResultsWithVersions().forEach(result => { result.previewVisible = false; });
         },
         search() {
             if (!this.selectedIndex) {
@@ -382,6 +416,12 @@ const SearchManager = {
                     alert(response.data.message || "Document deleted.");
                     if (this.searchMode === 'similar') {
                         this.results = this.results.filter(item => item.id !== result.id);
+                        this.results.forEach(group => {
+                            if (group.versions.some(version => version.id === result.id)) {
+                                group.versions = group.versions.filter(version => version.id !== result.id);
+                                if (group.versionsNextOffset !== null) group.versionsNextOffset -= 1;
+                            }
+                        });
                     } else if (this.activeTab === 'folder') {
                         this.fetchFolder(this.folderPath || '');
                     } else {
