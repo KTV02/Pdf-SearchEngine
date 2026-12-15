@@ -122,6 +122,18 @@ def test_year_constraint_and_amount_tiers(backend_module):
     assert search_ids(backend_module, "years:24") == []
 
 
+def test_indexing_handles_unicode_case_equivalents_in_month_names(backend_module):
+    ix = create_test_index(backend_module, 2)
+    write_documents(ix, [
+        document("dotless", "A.pdf", "29. aprıl 2024"),
+        document("dotted", "B.pdf", "APRİL 29, 2024"),
+        document("long-s", "C.pdf", "2. ſeptember 2024"),
+        document("invalid", "D.pdf", "31. aprıl 2024"),
+    ])
+    assert set(search_ids(backend_module, "years:2024")) == {"dotless", "dotted", "long-s"}
+    assert ix.doc_count() == 4
+
+
 @pytest.mark.parametrize("version", [1, 2])
 def test_exact_long_identifiers_in_nested_queries(backend_module, version):
     ix = create_test_index(backend_module, version)
