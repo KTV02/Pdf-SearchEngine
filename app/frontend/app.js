@@ -1,6 +1,6 @@
 new Vue({
     el: '#app',
-    mixins: [TaskManager, EmailManager, UploadManager, SearchManager, AdminManager, CloudManager, RemoteWorkerManager],
+    mixins: [TaskManager, EmailManager, UploadManager, SearchManager, AdminManager, CloudManager, RemoteWorkerManager, AIManager],
     data: {
         activeTab: 'search',
         indices: [],

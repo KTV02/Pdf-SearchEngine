@@ -11,3 +11,5 @@
 !request_identity.py
 !task_queue.py
 !requirements.security.lock
+!ai_sessions.py
+!ai_api.py

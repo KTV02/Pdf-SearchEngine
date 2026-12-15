@@ -6,6 +6,8 @@ from whoosh.query import And, AndNot, ConstantScoreQuery, Or, Phrase, Term
 from whoosh.reading import TermNotFound
 from whoosh.analysis import StemmingAnalyzer
 from PyPDF2 import PdfReader, PdfWriter
+from ai_api import assistant_api
+from ai_sessions import AIError, Sessions
 from remote_workers import (
     ARCHIVE_INDEX_DIR as REMOTE_WORKER_ARCHIVE_INDEX_DIR,
     STAGING_DIRNAME as REMOTE_WORKER_STAGING_DIRNAME,
@@ -217,6 +219,10 @@ NOISY_WERKZEUG_ACCESS_PATTERNS = (
 class NoisyWerkzeugEndpointFilter(logging.Filter):
     def filter(self, record):
         message = record.getMessage()
+        # Werkzeug can retain encoded separators even when Flask matched
+        # the decoded path. Cover absolute-form URLs and method errors too.
+        if re.search(r"(?:^|[\s/])(?:admin/+|worker/+)?ai(?:/|[?\s]|$)", unquote(message)):
+            return False
         return not any(pattern in message for pattern in NOISY_WERKZEUG_ACCESS_PATTERNS)
 
 
@@ -4278,7 +4284,10 @@ def resolve_request_principal():
             raise PolicyUpdateBusy
         request.environ["pdfsearch.access_config_locked"] = True
 
-    config = load_access_config()
+    return principal_for_policy(kind, login, load_access_config())
+
+
+def principal_for_policy(kind, login, config):
     permissions = config["users"].get(login, {})
     is_admin = kind in {"test", "local"} or (kind == "tailscale" and (
         permissions.get("admin", False) or login in get_initial_admin_logins()
@@ -4412,8 +4421,47 @@ def authorize_request():
         return authorization_error("This Tailscale user has no configured access", 403)
 
     g.skip_antivirus = principal["type"] == "test"
-    if not g.skip_antivirus:
+    if not g.skip_antivirus and not is_assistant_path():
         log_request_client_activity(principal)
+
+
+ai_sessions = Sessions(os.path.join(os.path.dirname(ACCESS_CONFIG_PATH), "ai_config.json"))
+
+
+def is_assistant_path():
+    path = re.sub(r"/+", "/", request.path)
+    return any(path == root or path.startswith(root + "/")
+               for root in ("/ai", "/admin/ai", "/worker/ai"))
+
+
+@app.after_request
+def protect_assistant_response(response):
+    # Include method errors and the SPA fallback, which have no blueprint.
+    if is_assistant_path():
+        response.cache_control.no_store = True
+    return response
+
+
+@contextmanager
+def current_ai_access():
+    principal = get_current_principal()
+    if not access_config_lock.acquire(timeout=1):
+        raise AIError(503, "Access policy is busy. Please retry.")
+    try:
+        try:
+            policy = read_access_config()
+        except (ValueError, OSError):
+            raise AIError(503, "Access policy unavailable.") from None
+        current = principal_for_policy(principal["type"], principal["login"], policy)
+        if (current["type"] == "tailscale" and not current["is_admin"]
+                and current["login"] not in policy["users"]):
+            raise AIError(403, "Access denied.")
+        yield current
+    finally:
+        access_config_lock.release()
+
+
+app.register_blueprint(assistant_api(ai_sessions, current_ai_access))
 
 
 def authorization_error(message, status):
@@ -5850,6 +5898,8 @@ def serve_frontend(path):
     """
     Serve static frontend files or fallback to index.html for Single Page Applications.
     """
+    if is_assistant_path():
+        return authorization_error("Unknown assistant route.", 404)
     if path and os.path.exists(os.path.join(app.static_folder, path)):
         return send_from_directory(app.static_folder, path)
     else:

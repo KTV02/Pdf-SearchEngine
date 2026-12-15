@@ -1,6 +1,7 @@
 # Explicit public source inputs only; update when adding a frontend asset.
 **
 !admin.js
+!ai.js
 !app.js
 !cloud.js
 !config.js

@@ -22,6 +22,7 @@ tests/**
 !email_processor/task_runner.py
 !email_processor/requirements.txt
 !tests/conftest.py
+!tests/test_ai_sessions.py
 !tests/test_backend_units.py
 !tests/test_browser_security.py
 !tests/test_browser_security_flask.py
@@ -37,3 +38,5 @@ tests/**
 !docker-compose.yml
 !compose.integration.yml
 !pytest.ini
+!backend/ai_sessions.py
+!backend/ai_api.py

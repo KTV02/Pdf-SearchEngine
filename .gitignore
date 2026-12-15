@@ -94,3 +94,5 @@ private_config.py
 .pypirc
 .aws/
 .kube/
+
+ai_config.json*

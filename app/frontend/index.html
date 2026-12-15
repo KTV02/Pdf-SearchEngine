@@ -21,6 +21,7 @@
     <script src="admin.js"></script>
     <script src="workers.js"></script>
     <script src="cloud.js"></script>
+    <script src="ai.js"></script>
     <script defer src="app.js"></script>
 </head>
 
@@ -144,13 +145,15 @@
         </div>
 
         <!-- Tabs -->
-        <div class="tabs">
-            <div class="tab" :class="{ active: activeTab === 'search' }" @click="activeTab = 'search'">Search</div>
-            <div class="tab" :class="{ active: activeTab === 'folder' }" @click="activeTab = 'folder'">Folder</div>
-            <div class="tab" :class="{ active: activeTab === 'upload' }" @click="activeTab = 'upload'">Upload</div>
-            <div class="tab" :class="{ active: activeTab === 'email' }" @click="activeTab = 'email'">Email</div>
-            <div class="tab" :class="{ active: activeTab === 'admin' }" @click="activeTab = 'admin'">Admin</div>
-        </div>
+        <nav class="tabs" aria-label="PDF Search Engine">
+            <button type="button" class="tab" ref="searchTab" :class="{ active: activeTab === 'search' }" :aria-pressed="String(activeTab === 'search')" @click="activeTab = 'search'">Search</button>
+            <button type="button" class="tab" :class="{ active: activeTab === 'folder' }" :aria-pressed="String(activeTab === 'folder')" @click="activeTab = 'folder'">Folder</button>
+            <button type="button" class="tab" :class="{ active: activeTab === 'upload' }" :aria-pressed="String(activeTab === 'upload')" @click="activeTab = 'upload'">Upload</button>
+            <button type="button" class="tab" :class="{ active: activeTab === 'email' }" :aria-pressed="String(activeTab === 'email')" @click="activeTab = 'email'">Email</button>
+            <button v-cloak v-if="aiProfiles.length" type="button" class="tab" :class="{ active: activeTab === 'ai' }"
+                :aria-pressed="String(activeTab === 'ai')" aria-controls="ai-tab-panel" @click="activeTab = 'ai'">AI</button>
+            <button type="button" class="tab" :class="{ active: activeTab === 'admin' }" :aria-pressed="String(activeTab === 'admin')" @click="activeTab = 'admin'">Admin</button>
+        </nav>
 
         <!-- Search Tab -->
         <div class="content" :class="{ active: activeTab === 'search' }">
@@ -417,6 +420,34 @@
                 <p>Please select an index to manage email tasks.</p>
             </div>
         </div>
+
+        <section v-cloak v-if="aiProfiles.length" v-show="activeTab === 'ai'" id="ai-tab-panel" class="ai-panel" aria-labelledby="ai-title">
+            <h3 id="ai-title">AI Session Simulation</h3>
+            <label class="ai-field">
+                Profile
+                <select v-model="aiProfileId" :disabled="!!aiRun" required @change="onAiProfileChange">
+                    <option disabled value="">Select a profile</option>
+                    <option v-for="profile in aiProfiles" :key="profile.id" :value="profile.id">{{ profile.label }}</option>
+                </select>
+            </label>
+            <fieldset v-if="aiSelectedProfile" class="ai-indices" :disabled="!!aiRun">
+                <legend>Select at least one index</legend>
+                <div class="ai-index-options">
+                    <label v-for="index in aiSelectedProfile.indices" :key="index" class="ai-checkbox">
+                        <input type="checkbox" v-model="aiIndices" :value="index">
+                        <span>{{ index }}</span>
+                    </label>
+                </div>
+            </fieldset>
+            <div class="admin-action-group">
+                <button type="button" :disabled="!aiCanStart" @click="startAiSimulation">Start Simulation</button>
+                <button v-if="aiRun" type="button" :disabled="aiRun.state === 'stopping'" @click="cancelAiSimulation">
+                    {{ aiRun.state === 'uncertain' ? 'Retry Stop' : aiRun.state === 'ready' ? 'Stop Simulation' : aiRun.state === 'stopping' ? 'Stopping…' : 'Cancel Start' }}
+                </button>
+            </div>
+            <div class="admin-status ai-feedback" role="status">{{ aiStatusMessage }}</div>
+            <div v-if="aiError" class="ai-error" role="alert">{{ aiError }}</div>
+        </section>
 
         <!-- Admin Tab -->
         <div class="content" :class="{ active: activeTab === 'admin' }">
@@ -791,6 +822,56 @@
                     </div>
                 </div>
             </div>
+
+            <details v-cloak v-if="aiCanManageSettings" class="ai-settings" @toggle="onAiSettingsToggle">
+                <summary>AI Settings</summary>
+                <p class="admin-status">AI sessions use a simulated provider.</p>
+                <div v-if="aiSettingsBusy && !aiSettings" class="admin-status" role="status">Loading AI settings…</div>
+                <form v-if="aiSettings" novalidate @submit.prevent="saveAiSettings">
+                    <fieldset class="ai-settings-fields" :disabled="aiSettingsBusy">
+                        <legend class="ai-visually-hidden">AI settings</legend>
+                        <label class="ai-checkbox">
+                            <input type="checkbox" v-model="aiSettings.enabled">
+                            <span>Enable AI sessions</span>
+                        </label>
+                        <fieldset v-for="(profile, position) in aiSettings.profiles" :key="profile.key" class="ai-profile-card">
+                            <legend>Profile {{ position + 1 }}</legend>
+                            <div class="ai-profile-fields">
+                                <label class="ai-field">
+                                    Label
+                                    <input type="text" v-model.trim="profile.label" required>
+                                </label>
+                                <label class="ai-field">
+                                    Profile ID
+                                    <input type="text" v-model.trim="profile.id" maxlength="48" placeholder="e.g. demo-profile" required>
+                                </label>
+                                <label class="ai-field">
+                                    Idle timeout (seconds)
+                                    <input type="number" v-model.number="profile.idle_seconds" min="60" max="3600" step="1" required>
+                                </label>
+                            </div>
+                            <fieldset class="ai-indices">
+                                <legend>Indices</legend>
+                                <div v-if="aiProfileIndexOptions(profile).length" class="ai-index-options">
+                                    <label v-for="index in aiProfileIndexOptions(profile)" :key="index" class="ai-checkbox">
+                                        <input type="checkbox" v-model="profile.indices" :value="index">
+                                        <span>{{ index }}{{ aiReadableIndices.includes(index) ? '' : ' (unavailable)' }}</span>
+                                    </label>
+                                </div>
+                                <div v-else class="admin-status ai-feedback">No indices available.</div>
+                            </fieldset>
+                            <button type="button" :aria-label="'Remove profile ' + (position + 1)" @click="removeAiProfile(profile.key)">Remove Profile</button>
+                        </fieldset>
+                        <div class="admin-action-group">
+                            <button type="button" @click="addAiProfile">Add Profile</button>
+                            <button type="submit">{{ aiSettingsBusy ? 'Saving…' : 'Save AI Settings' }}</button>
+                        </div>
+                    </fieldset>
+                </form>
+                <button v-else-if="!aiSettingsBusy" type="button" @click="loadAiSettings">Load AI Settings</button>
+                <div v-if="aiSettingsNotice" class="admin-status ai-feedback" role="status">{{ aiSettingsNotice }}</div>
+                <div v-if="aiSettingsError" class="ai-error" role="alert">{{ aiSettingsError }}</div>
+            </details>
 
             <details v-if="currentUser.is_admin" class="remote-workers" @toggle="onRemoteWorkersToggle">
                 <summary>Remote workers <span class="remote-workers-hint">rebuild an index on another computer</span></summary>

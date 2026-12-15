@@ -91,6 +91,7 @@ h1 {
 /* Tabs */
 .tabs {
     display: flex;
+    flex-wrap: wrap;
     justify-content: center;
     margin-bottom: 20px;
     border-bottom: 2px solid #ccc;
@@ -99,20 +100,136 @@ h1 {
 .tab {
     padding: 10px 20px;
     cursor: pointer;
+    font-family: inherit;
     font-size: 16px;
     font-weight: bold;
     color: #555;
+    background: transparent;
+    border: 0;
     border-bottom: 2px solid transparent;
     transition: color 0.3s, border-bottom 0.3s;
 }
 
 .tab:hover {
-    color: #007BFF;
+    color: #0056b3;
 }
 
 .tab.active {
-    color: #007BFF;
+    color: #0056b3;
     border-bottom: 2px solid #007BFF;
+}
+
+[v-cloak] {
+    display: none !important;
+}
+
+.ai-panel,
+.ai-settings-fields,
+.ai-profile-card {
+    display: grid;
+    gap: 12px;
+}
+
+.ai-panel h3,
+.ai-feedback {
+    margin: 0;
+}
+
+.ai-field {
+    display: grid;
+    gap: 5px;
+    max-width: 100%;
+    color: #333;
+    font-size: 14px;
+}
+
+.ai-field input,
+.ai-field select {
+    min-width: 0;
+    width: 100%;
+    box-sizing: border-box;
+    padding: 8px;
+    border: 1px solid #888;
+    border-radius: 5px;
+    font: inherit;
+}
+
+.ai-panel > .ai-field {
+    max-width: 320px;
+}
+
+.ai-indices,
+.ai-profile-card,
+.ai-settings-fields {
+    min-inline-size: 0;
+    margin: 0;
+}
+
+.ai-indices,
+.ai-profile-card {
+    padding: 8px 12px 12px;
+    border: 1px solid #ccc;
+    border-radius: 5px;
+}
+
+.ai-index-options {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+}
+
+.ai-checkbox {
+    display: inline-flex;
+    align-items: flex-start;
+    gap: 6px;
+    min-width: 0;
+    min-height: 24px;
+    overflow-wrap: anywhere;
+}
+
+.ai-checkbox input {
+    flex: none;
+}
+
+.ai-settings {
+    margin-top: 24px;
+    padding-top: 12px;
+    border-top: 1px solid #ddd;
+}
+
+.ai-settings summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+
+.ai-settings-fields {
+    padding: 0;
+    border: 0;
+}
+
+.ai-profile-fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+    gap: 10px;
+}
+
+.ai-profile-card > button {
+    justify-self: start;
+}
+
+.ai-error {
+    margin: 8px 0 0;
+    color: #9c202c;
+    font-size: 14px;
+}
+
+.ai-visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
 }
 
 /* Centered Search Bar */
