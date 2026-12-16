@@ -13,3 +13,8 @@
 !requirements.security.lock
 !ai_sessions.py
 !ai_api.py
+!ai_common.py
+!ai_providers.py
+!ai_runtime.py
+!ai_pull.py
+!ai_worker.py

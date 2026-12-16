@@ -422,12 +422,14 @@
         </div>
 
         <section v-cloak v-if="aiProfiles.length" v-show="activeTab === 'ai'" id="ai-tab-panel" class="ai-panel" aria-labelledby="ai-title">
-            <h3 id="ai-title">AI Session Simulation</h3>
+            <h3 id="ai-title">AI Sessions</h3>
             <label class="ai-field">
                 Profile
                 <select v-model="aiProfileId" :disabled="!!aiRun" required @change="onAiProfileChange">
                     <option disabled value="">Select a profile</option>
-                    <option v-for="profile in aiProfiles" :key="profile.id" :value="profile.id">{{ profile.label }}</option>
+                    <option v-for="profile in aiProfiles" :key="profile.id" :value="profile.id">
+                        {{ profile.label }}{{ profile.provider === 'mock' ? ' (Simulation)' : '' }}
+                    </option>
                 </select>
             </label>
             <fieldset v-if="aiSelectedProfile" class="ai-indices" :disabled="!!aiRun">
@@ -440,12 +442,15 @@
                 </div>
             </fieldset>
             <div class="admin-action-group">
-                <button type="button" :disabled="!aiCanStart" @click="startAiSimulation">Start Simulation</button>
-                <button v-if="aiRun" type="button" :disabled="aiRun.state === 'stopping'" @click="cancelAiSimulation">
-                    {{ aiRun.state === 'uncertain' ? 'Retry Stop' : aiRun.state === 'ready' ? 'Stop Simulation' : aiRun.state === 'stopping' ? 'Stopping…' : 'Cancel Start' }}
+                <button type="button" :disabled="!aiCanStart" @click="startAiSession">
+                    {{ aiSelectedProfile && aiSelectedProfile.provider === 'mock' ? 'Start Simulation' : 'Start Session' }}
+                </button>
+                <button v-if="aiRun" type="button" :disabled="aiRun.state === 'stopping'" @click="cancelAiSession">
+                    {{ aiStopLabel }}
                 </button>
             </div>
             <div class="admin-status ai-feedback" role="status">{{ aiStatusMessage }}</div>
+            <p v-if="aiStartupElapsed" class="admin-status ai-feedback">Elapsed startup time {{ aiStartupElapsed }}. Model startup can take several minutes.</p>
             <div v-if="aiError" class="ai-error" role="alert">{{ aiError }}</div>
         </section>
 
@@ -825,7 +830,6 @@
 
             <details v-cloak v-if="aiCanManageSettings" class="ai-settings" @toggle="onAiSettingsToggle">
                 <summary>AI Settings</summary>
-                <p class="admin-status">AI sessions use a simulated provider.</p>
                 <div v-if="aiSettingsBusy && !aiSettings" class="admin-status" role="status">Loading AI settings…</div>
                 <form v-if="aiSettings" novalidate @submit.prevent="saveAiSettings">
                     <fieldset class="ai-settings-fields" :disabled="aiSettingsBusy">
@@ -834,6 +838,11 @@
                             <input type="checkbox" v-model="aiSettings.enabled">
                             <span>Enable AI sessions</span>
                         </label>
+                        <div v-if="aiTargetsBusy" class="admin-status" role="status">Loading AI targets…</div>
+                        <div v-else-if="aiTargetsError">
+                            <p class="ai-error" role="alert">{{ aiTargetsError }}</p>
+                            <button type="button" @click="loadAiTargets">Retry Loading Targets</button>
+                        </div>
                         <fieldset v-for="(profile, position) in aiSettings.profiles" :key="profile.key" class="ai-profile-card">
                             <legend>Profile {{ position + 1 }}</legend>
                             <div class="ai-profile-fields">
@@ -850,6 +859,18 @@
                                     <input type="number" v-model.number="profile.idle_seconds" min="60" max="3600" step="1" required>
                                 </label>
                             </div>
+                            <label class="ai-field">
+                                Model target
+                                <select v-model="profile.targetChoice">
+                                    <option value="mock">Mock (Simulation)</option>
+                                    <option v-if="!aiTargetAvailable(profile.targetChoice)" :value="profile.targetChoice" disabled>
+                                        {{ profile.targetChoice.split(':')[1] }} ({{ aiTargetsBusy ? 'loading' : 'unavailable' }})
+                                    </option>
+                                    <option v-for="target in aiTargets" :key="target.id" :value="aiTargetChoice(target)">
+                                        {{ aiTargetLabel(target) }}
+                                    </option>
+                                </select>
+                            </label>
                             <fieldset class="ai-indices">
                                 <legend>Indices</legend>
                                 <div v-if="aiProfileIndexOptions(profile).length" class="ai-index-options">

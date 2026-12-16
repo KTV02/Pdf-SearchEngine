@@ -96,3 +96,4 @@ private_config.py
 .kube/
 
 ai_config.json*
+ai_targets.json*

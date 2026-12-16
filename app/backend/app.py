@@ -7,7 +7,9 @@ from whoosh.reading import TermNotFound
 from whoosh.analysis import StemmingAnalyzer
 from PyPDF2 import PdfReader, PdfWriter
 from ai_api import assistant_api
-from ai_sessions import AIError, Sessions
+from ai_common import AIError
+from ai_sessions import Sessions
+from ai_runtime import ModelRuntime
 from remote_workers import (
     ARCHIVE_INDEX_DIR as REMOTE_WORKER_ARCHIVE_INDEX_DIR,
     STAGING_DIRNAME as REMOTE_WORKER_STAGING_DIRNAME,
@@ -4396,8 +4398,8 @@ def extract_zip_safely(zip_ref, destination):
 @app.before_request
 def authorize_request():
     if request.path.startswith("/worker/"):
-        # Remote index workers authenticate with their own bearer token in each
-        # route (`current_remote_worker`), never with a browser identity.
+        # Index and assistant worker routes each authenticate separate bearer
+        # tokens and never accept a browser identity.
         return None
     if (request.endpoint == "health" and request.method in {"GET", "HEAD"}) or (
         request.method == "OPTIONS" and request.url_rule and request.url_rule.provide_automatic_options
@@ -4443,8 +4445,12 @@ def protect_assistant_response(response):
 
 
 @contextmanager
-def current_ai_access():
-    principal = get_current_principal()
+def current_ai_access(owner=None):
+    if owner is None:
+        principal = get_current_principal()
+        owner = principal["type"], principal["id"]
+    kind, identifier = owner
+    login = "" if kind == "local" else identifier
     if not access_config_lock.acquire(timeout=1):
         raise AIError(503, "Access policy is busy. Please retry.")
     try:
@@ -4452,7 +4458,7 @@ def current_ai_access():
             policy = read_access_config()
         except (ValueError, OSError):
             raise AIError(503, "Access policy unavailable.") from None
-        current = principal_for_policy(principal["type"], principal["login"], policy)
+        current = principal_for_policy(kind, login, policy)
         if (current["type"] == "tailscale" and not current["is_admin"]
                 and current["login"] not in policy["users"]):
             raise AIError(403, "Access denied.")
@@ -4461,6 +4467,7 @@ def current_ai_access():
         access_config_lock.release()
 
 
+ai_sessions.runtime = ModelRuntime(ai_sessions, current_ai_access)
 app.register_blueprint(assistant_api(ai_sessions, current_ai_access))
 
 

@@ -1,29 +1,25 @@
 """Administrative configuration and process-local state for AI sessions."""
 
+import hmac
 import json
 import os
-import re
 import secrets
 import tempfile
 import threading
 import time
 from contextlib import suppress
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+
+from ai_common import AIError, PROFILE_ID, _json_object
+from ai_providers import load_targets
 
 
 SESSION_TTL_SECONDS = 8 * 60 * 60
 MAX_SESSIONS = 128
 MAX_SESSIONS_PER_OWNER = 8
-PROFILE_ID = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 PROFILE_FIELDS = {"id", "label", "provider", "indices", "idle_seconds"}
-
-
-class AIError(Exception):
-    def __init__(self, status, message):
-        super().__init__(message)
-        self.status = status
 
 
 class MockProvider:
@@ -55,6 +51,9 @@ class _SessionEntry:
     idle_seconds: int
     created_at: float
     last_active: float
+    target_name: str = ""
+    target: dict = field(default=None, repr=False)
+    startup: object = None
 
 
 def _valid_profile_id(value):
@@ -69,7 +68,10 @@ def _validate_config(data):
 
     profile_ids = set()
     for profile in data["profiles"]:
-        if not isinstance(profile, dict) or profile.keys() != PROFILE_FIELDS:
+        if not isinstance(profile, dict):
+            raise AIError(400, "Invalid AI profile")
+        expected = PROFILE_FIELDS if profile.get("provider") == "mock" else PROFILE_FIELDS | {"target"}
+        if profile.keys() != expected:
             raise AIError(400, "Invalid AI profile fields")
         profile_id = profile["id"]
         if not _valid_profile_id(profile_id) or profile_id in profile_ids:
@@ -77,7 +79,9 @@ def _validate_config(data):
         label = profile["label"]
         if not isinstance(label, str) or not label.strip() or len(label) > 80 or not label.isprintable():
             raise AIError(400, "Invalid AI profile label")
-        if not isinstance(profile["provider"], str) or profile["provider"] != "mock":
+        if profile["provider"] not in ("mock", "local", "pull") or (
+            "target" in profile and not _valid_profile_id(profile["target"])
+        ):
             raise AIError(400, "Invalid AI profile provider")
         indices = profile["indices"]
         if not isinstance(indices, list) or not all(isinstance(index, str) and index for index in indices):
@@ -88,13 +92,6 @@ def _validate_config(data):
         if type(idle_seconds) is not int or not 60 <= idle_seconds <= 3600:
             raise AIError(400, "Invalid AI profile idle timeout")
         profile_ids.add(profile_id)
-
-
-def _json_object(pairs):
-    data = dict(pairs)
-    if len(data) != len(pairs):
-        raise ValueError("Duplicate JSON fields")
-    return data
 
 
 def _index_set(indices):
@@ -113,6 +110,8 @@ def _validate_owner(owner):
 class Sessions:
     def __init__(self, path):
         self._path = Path(path)
+        self.runtime = None
+        self._revision_key = secrets.token_bytes(32)
         self._lock = threading.RLock()
         self._config = {"enabled": False, "profiles": []}
         self._sessions: dict[str, _SessionEntry] = {}
@@ -160,6 +159,24 @@ class Sessions:
                 with suppress(OSError):
                     temporary_path.unlink()
 
+    def targets(self):
+        return load_targets(self._path.with_name("ai_targets.json"))
+
+    def revision(self, profile, target):
+        """Bind explicit start intent to the displayed profile and operator target."""
+        if target is None:
+            return None
+        encoded = json.dumps([profile, target], sort_keys=True, separators=(",", ":")).encode()
+        return hmac.digest(self._revision_key, encoded, "sha256").hex()
+
+    def _target(self, profile):
+        if profile["provider"] == "mock":
+            return None
+        target = self.targets().get(profile["target"])
+        if not target or target["provider"] != profile["provider"]:
+            raise AIError(409, "AI target unavailable.")
+        return target
+
     def config(self) -> dict:
         with self._lock:
             self._refresh_config()
@@ -169,10 +186,13 @@ class Sessions:
         _validate_config(data)
         data = deepcopy(data)
         known = _index_set(known_indices)
-        if any(not known.issuperset(profile["indices"]) for profile in data["profiles"]):
+        if data["enabled"] and any(not known.issuperset(profile["indices"]) for profile in data["profiles"]):
             raise AIError(400, "AI configuration references an unknown index")
         with self._lock:
             self._refresh_config()
+            if data["enabled"]:
+                for profile in data["profiles"]:
+                    self._target(profile)
             self._write_config(data)
             self._apply_config(data)
             return deepcopy(self._config)
@@ -181,12 +201,12 @@ class Sessions:
         expired = [
             sid for sid, entry in self._sessions.items()
             if now - entry.created_at >= SESSION_TTL_SECONDS
-            or now - entry.last_active >= entry.idle_seconds
+            or (entry.startup is None and now - entry.last_active >= entry.idle_seconds)
         ]
         for sid in expired:
             del self._sessions[sid]
 
-    def create(self, owner, profile_id, indices, allowed) -> Session:
+    def create(self, owner, profile_id, indices, allowed, revision=None) -> Session:
         _validate_owner(owner)
         if not _valid_profile_id(profile_id):
             raise AIError(400, "Invalid AI profile ID")
@@ -206,6 +226,9 @@ class Sessions:
             if not scope.issuperset(selection):
                 raise AIError(403, "Access denied to selected indices")
 
+            target = self._target(profile)
+            if revision != self.revision(profile, target):
+                raise AIError(409, "AI profile changed. Refresh your selection.")
             now = time.monotonic()
             self._prune(now)
             # Retain stopped status until the next session is created.
@@ -219,7 +242,9 @@ class Sessions:
             while sid in self._sessions:
                 sid = secrets.token_urlsafe(32)
             session = Session(sid, owner, selection, profile_id)
-            self._sessions[sid] = _SessionEntry(session, profile["idle_seconds"], now, now)
+            self._sessions[sid] = _SessionEntry(
+                session, profile["idle_seconds"], now, now, profile.get("target", ""), target
+            )
             return session
 
     def _lookup(self, owner, sid, allowed):
@@ -232,19 +257,35 @@ class Sessions:
         entry = self._sessions.get(sid)
         if entry is None or entry.session.owner != owner:
             raise AIError(404, "AI session not found")
+        if entry.startup is not None and now >= entry.startup.deadline:
+            entry.startup = None
+            entry.session = replace(entry.session, state="failed")
+            entry.last_active = now
         if not _index_set(allowed).issuperset(entry.session.indices):
             raise AIError(403, "Access denied to selected indices")
         return entry
 
+    def active_target(self, entry):
+        if entry.target is not None and self.targets().get(entry.target_name) != entry.target:
+            raise AIError(409, "AI target has changed. Start a new session.")
+        return entry.target
+
     def get(self, owner, sid, allowed) -> Session:
         with self._lock:
-            return self._lookup(owner, sid, allowed).session
+            entry = self._lookup(owner, sid, allowed)
+            if entry.session.state != "stopped":
+                self.active_target(entry)
+            return entry.session
 
     def start(self, owner, sid, allowed) -> Session:
         with self._lock:
             entry = self._lookup(owner, sid, allowed)
             if entry.session.state == "stopped":
                 raise AIError(409, "AI session has been stopped")
+            if self.active_target(entry) is not None:
+                if entry.session.state == "idle":
+                    self.runtime.begin(entry)
+                return entry.session
             if entry.session.state == "idle":
                 entry.last_active = time.monotonic()
                 try:
@@ -259,5 +300,6 @@ class Sessions:
     def cancel(self, owner, sid, allowed) -> Session:
         with self._lock:
             entry = self._lookup(owner, sid, allowed)
+            entry.startup = None
             entry.session = replace(entry.session, state="stopped")
             return entry.session

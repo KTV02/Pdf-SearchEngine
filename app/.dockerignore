@@ -23,6 +23,8 @@ tests/**
 !email_processor/requirements.txt
 !tests/conftest.py
 !tests/test_ai_sessions.py
+!tests/test_ai_providers.py
+!tests/test_ai_pull.py
 !tests/test_backend_units.py
 !tests/test_browser_security.py
 !tests/test_browser_security_flask.py
@@ -40,3 +42,8 @@ tests/**
 !pytest.ini
 !backend/ai_sessions.py
 !backend/ai_api.py
+!backend/ai_common.py
+!backend/ai_providers.py
+!backend/ai_runtime.py
+!backend/ai_pull.py
+!backend/ai_worker.py
