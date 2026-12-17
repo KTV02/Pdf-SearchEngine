@@ -8078,45 +8078,20 @@ def move_with_unique_name(file_path, target_folder):
 
 def compress_pdf_page(page_path, output_path):
     """
-    Force-rasterize a single PDF page using Ghostscript at 300 DPI,
-    and fallback to QPDF if Ghostscript fails.
-
-    WARNING: This approach converts all vector/text to images.
-    The resulting file may be larger and is no longer "vector-based".
+    Compress a single PDF page with qpdf: lossless images become JPEG where that is
+    smaller, and streams are recompressed. Text and vector graphics are unchanged.
+    Returns False if no valid output was written; the caller then keeps the page as it is.
     """
-
     try:
-        # Ghostscript command to force rasterization
-        gs_command = [
-            "gs",
-            "-sDEVICE=pdfwrite",
-            "-dCompatibilityLevel=1.4",
-            "-r300",             # Render pages at 300 DPI
-            "-dNOPAUSE",         # Don't pause after each page
-            "-dBATCH",           # Run in batch mode
-            "-dQUIET",           # Run in quietmode
-            f"-sOutputFile={output_path}",
-            page_path
-        ]
-
-        subprocess.run(gs_command, check=True)
-        logger.info(f"Page successfully forced to raster at 300 DPI: {output_path}")
-        return True
-
-    except subprocess.CalledProcessError as e:
-        logger.warning(f"Ghostscript failed for page {page_path}: {e}. Trying QPDF fallback...")
-
-    # Fallback to QPDF (note: QPDF does NOT force rasterization)
-    try:
-        qpdf_command = [
-            "qpdf", "--linearize", page_path, output_path
-        ]
-        subprocess.run(qpdf_command, check=True)
-        logger.info(f"Page successfully processed using QPDF: {output_path}")
-        return True
-    except subprocess.CalledProcessError as e:
-        logger.error(f"QPDF failed for page {page_path}: {e}")
+        subprocess.run([
+            "qpdf", "--warning-exit-0", "--optimize-images", "--recompress-flate",
+            "--compression-level=9", "--remove-unreferenced-resources=yes",
+            page_path, output_path,
+        ], check=True)
+    except (OSError, subprocess.CalledProcessError) as e:
+        logger.warning(f"qpdf could not compress page {page_path}: {e}")
         return False
+    return True
 
 
 def compress_pdf(input_path, output_path, should_pause=None):
@@ -8124,7 +8099,7 @@ def compress_pdf(input_path, output_path, should_pause=None):
     Compress a PDF file or an image by:
       1) Converting any input images to single-page PDF,
       2) Splitting the PDF into pages,
-      3) Force-rasterizing each page with Ghostscript,
+      3) Compressing each page with qpdf,
       4) Merging all pages into the final output PDF.
 
     Args:
@@ -8134,7 +8109,7 @@ def compress_pdf(input_path, output_path, should_pause=None):
     # Create a temporary directory for processing
     temp_dir = tempfile.mkdtemp()
     pdf_input_path = None
-    processed_pages = []  # To keep track of rasterized page file paths
+    processed_pages = []  # To keep track of compressed page file paths
     logger.info(f"Created temporary directory: {temp_dir}")
 
     try:
@@ -8173,7 +8148,7 @@ def compress_pdf(input_path, output_path, should_pause=None):
                 page_writer.write(page_file)
             logger.info(f"Saved page {page_num} to temporary file: {page_path}")
 
-            # --- STEP 3: Force-rasterize each page with Ghostscript --- #
+            # --- STEP 3: Compress each page with qpdf --- #
             success = compress_pdf_page(page_path, compressed_page_path)
             if success:
                 processed_pages.append(compressed_page_path)
