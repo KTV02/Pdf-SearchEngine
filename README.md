@@ -154,4 +154,10 @@ Every pull request runs the `test` job (script lint and offline tests) and the `
 
 ## License
 
-[MIT License](LICENSE).
+Copyright (C) 2026 KTV02
+
+PDF Search Engine is free software under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`). It comes without any warranty. If you distribute it, or let others use a modified version over a network, you must offer them its source code under the same licence. The link at the bottom of the web interface serves this purpose; point it to your own source if you run a modified version.
+
+A [commercial licence](COMMERCIAL.md) without these conditions is available on request. [Third-party components](THIRD_PARTY_NOTICES.md) keep their own licences. Contributions require the agreement described in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+Versions up to and including commit `6e496f6` were published under the MIT License and remain available under it.
