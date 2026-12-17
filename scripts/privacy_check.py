@@ -11,6 +11,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path, PurePosixPath
+import platform
 import re
 import subprocess
 import sys
@@ -113,7 +114,8 @@ def path_problem(path, policy, mode='100644'):
                              'compose.rendered.', 'docker-inspect.']):
         return 'local configuration or diagnostic output'
     if (path not in policy.get('reviewed_binary_blobs', {})
-            and not any(glob_regex(x).fullmatch(path) for x in policy['public_paths'])):
+            and not any(glob_regex(x).fullmatch(path)
+                        for x in policy['public_paths'] + policy.get('private_paths', []))):
         return 'path outside reviewed public source locations'
     return None
 
@@ -352,6 +354,8 @@ def reference_messages(policy, profile):
     raw = git('for-each-ref', '--format=%(refname)%00%(objectname)%00%(objecttype)').stdout
     for row in raw.splitlines():
         name, obj, kind = row.decode().split('\0')
+        if name.startswith(LOCAL_REFS):
+            continue
         if content_problems(name.encode(), policy, profile=profile):
             raise Blocked('A reference name contains potentially private content; name suppressed.')
         messages.append(name.encode())
@@ -407,6 +411,31 @@ def pushed_updates(stream):
     return tips, names
 
 
+GITHUB_URL = re.compile(r'(?:https://(?:[^@/]+@)?github\.com/|(?:ssh://)?git@github\.com[:/])'
+                        r'([\w.-]+/[\w.-]+?)(?:\.git)?/?', re.I)
+# T3 Code keeps local checkpoints here. They are never pushed unless named as a pushed tip.
+LOCAL_REFS = 'refs/t3/'
+ALL_REFS = ['--exclude=' + LOCAL_REFS + '*', '--all']
+
+
+def check_private_sources(revisions, policy, url):
+    """Commercial sources may only be sent to the one private repository named in local Git config.
+
+    The whole ancestry counts, so deleting the files in a later commit does not help.
+    """
+    patterns = policy.get('private_paths', [])
+    if not revisions or not patterns:
+        return
+    allowed = git('config', '--local', '--get', 'privacy.privateRepository', check=False).stdout.decode().strip()
+    target = GITHUB_URL.fullmatch(url or '')
+    if allowed and target and target.group(1).casefold() == allowed.casefold():
+        return
+    if git('rev-list', '-1', '--full-history', *revisions, '--',
+           *[':(top,glob)' + x for x in patterns]).stdout.strip():
+        raise Blocked('These commits contain sources of the private edition. They may only be pushed to the '
+                      'repository set in privacy.privateRepository; see docs/editions.md.')
+
+
 def local_build_overrides():
     """Untracked Dockerfile-specific ignore files would replace the reviewed allowlists."""
     tracked = set(git('ls-files', '-z').stdout.decode().split('\0'))
@@ -425,7 +454,11 @@ def local_build_overrides():
 
 
 def scanner_path():
-    path = git_path('privacy-tools/gitleaks')
+    # A checkout synchronized between machines can hold one scanner per platform.
+    machine = platform.machine().lower().replace('aarch64', 'arm64').replace('x86_64', 'x64')
+    path = git_path(f'privacy-tools/gitleaks.{platform.system().lower()}-{machine}')
+    if not path.is_file():
+        path = git_path('privacy-tools/gitleaks')
     if not path.is_file():
         raise Blocked('Install the pinned scanner first: python3 scripts/install_privacy_guards.py')
     return path
@@ -439,7 +472,7 @@ def run_scanner(mode, data=None, log_options=None):
                 '--config', str(ROOT / '.gitleaks.toml'), '--report-format=json',
                 '--report-path=' + str(report)]
         if mode == 'git':
-            args += [str(ROOT), '--log-opts=' + (log_options or '--all')]
+            args += [str(ROOT), '--log-opts=' + (log_options or ' '.join(ALL_REFS))]
         result = subprocess.run(args, input=data, capture_output=True)
         if result.returncode == 1:
             raise Blocked('Credential scanner blocked publication. Matched values and raw output were suppressed.')
@@ -479,6 +512,7 @@ def main(argv=None, stdin=None):
     group.add_argument('--history', action='store_true')
     group.add_argument('--commit-message', type=Path)
     parser.add_argument('--hook', choices=['pre-commit', 'commit-msg', 'pre-push'])
+    parser.add_argument('--push-url', default='', help='Destination URL, passed by the pre-push hook.')
     args = parser.parse_args(argv)
     tips, push_names = [], []
     if args.hook == 'pre-push':
@@ -496,6 +530,10 @@ def main(argv=None, stdin=None):
         raise Blocked('Stage/commit scanner configuration changes before privacy checking.')
     allow_missing = git('config', '--bool', 'privacy.allowMissingProfile', check=False).stdout.strip() == b'true'
     profile = without_public_values(load_profile(required=bool(args.hook) and not allow_missing), policy)
+    if args.hook == 'pre-push':
+        check_private_sources(tips, policy, args.push_url)
+    elif args.history and os.environ.get('GITHUB_ACTIONS') == 'true':
+        check_private_sources(['HEAD'], policy, 'https://github.com/' + os.environ.get('GITHUB_REPOSITORY', ''))
     seen = set()
     if args.commit_message:
         data = args.commit_message.read_bytes()
@@ -517,10 +555,10 @@ def main(argv=None, stdin=None):
     else:
         if any(content_problems(name.encode(), policy, profile=profile) for name in push_names):
             raise Blocked('A pushed reference name contains potentially private content; name suppressed.')
-        roots = set(git('rev-list', '--max-parents=0', '--all', *tips).stdout.decode().split())
+        roots = set(git('rev-list', '--max-parents=0', *ALL_REFS, *tips).stdout.decode().split())
         if not roots or not roots.issubset(set(policy['allowed_roots'])):
             raise Blocked('Unreviewed/older root history detected; publish from the clean upstream checkout.')
-        commits = git('rev-list', '--all', *tips).stdout.decode().split()
+        commits = git('rev-list', *ALL_REFS, *tips).stdout.decode().split()
         messages = reference_messages(policy, profile)
         for sha in commits:
             raw = git('show', '-s', '--format=%an%x00%ae%x00%cn%x00%ce%x00%B', sha).stdout
@@ -546,7 +584,7 @@ def main(argv=None, stdin=None):
         read = lambda p: blob_bytes(dict((p, obj) for p, _, obj in current)[p])
         check_build_inputs(current, read)
         local_build_overrides()
-        run_scanner('git', log_options=' '.join(['--all', *tips]))
+        run_scanner('git', log_options=' '.join([*ALL_REFS, *tips]))
         run_scanner('stdin', b'\n'.join(messages))
     print('Privacy checks passed. Review new prose, examples, and policy changes before publication.')
     return 0

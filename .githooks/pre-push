@@ -7,4 +7,4 @@ if [ ! -f "$checker" ]; then
     echo "Privacy guard is unavailable on this checkout; review the guard files and run python3 scripts/install_privacy_guards.py." >&2
     exit 1
 fi
-exec python3 "$checker" --hook pre-push --history
+exec python3 "$checker" --hook pre-push --history --push-url "${2:-}"
