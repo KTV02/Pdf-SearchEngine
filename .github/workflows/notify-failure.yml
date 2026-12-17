@@ -1,0 +1,43 @@
+name: Failure notification
+
+# Posts to Discord when one of these workflows fails. It runs after them in the context of main,
+# because the webhook is in the `notifications` environment, which only main may use. This also
+# covers branches, pull requests and release tags without giving them the webhook.
+on:
+  workflow_run:
+    workflows: [Pipeline, Publication privacy, Release]
+    types: [completed]
+
+permissions:
+  actions: read
+
+jobs:
+  notify:
+    name: Discord message on failure
+    # Not for forks. The privacy check also runs on every push, so its pull request run would
+    # only repeat the same message.
+    if: >-
+      contains(fromJSON('["failure", "timed_out", "startup_failure"]'), github.event.workflow_run.conclusion) &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      !(github.event.workflow_run.name == 'Publication privacy' && github.event.workflow_run.event == 'pull_request')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: notifications
+    steps:
+      - name: Post to Discord
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          WORKFLOW: ${{ github.event.workflow_run.name }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          if [ -z "$DISCORD_WEBHOOK_URL" ]; then echo "::warning::No Discord webhook set, so nothing was sent."; exit 0; fi
+          failed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name] | join(", ")')
+          # The deploy job posts its own result.
+          if [ "$failed" = "deploy / deploy" ]; then echo "Already reported by the deploy job."; exit 0; fi
+          text="❌ **$GITHUB_REPOSITORY**: $WORKFLOW failed on $BRANCH (${failed:-no job started})"
+          jq -n --arg text "$text" --arg link "<$RUN_URL>" '{content: "\($text)\n\($link)", allowed_mentions: {parse: []}}' |
+            curl -fsS --max-time 20 --retry 3 -H 'Content-Type: application/json' --data @- "$DISCORD_WEBHOOK_URL"
