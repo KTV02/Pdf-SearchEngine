@@ -15,6 +15,7 @@ This page describes the automated deployment of the maintainer's installation an
 - `build` builds the three images on native amd64 and arm64 runners and runs the integration suite against them. On `main` it pushes exactly these tested images as `sha-<commit>-<arch>`.
 - `publish` combines both architectures into one multi-arch tag `sha-<commit>`. Tags are never overwritten.
 - `deploy` runs in the `production` environment, which requires a manual approval in GitHub before the job starts. Until then the job has no secrets and cannot reach the tailnet. Before that, the `request approval` job posts the waiting deploy and the run link to Discord. It uses the separate `notifications` environment, which holds only the webhook and needs no approval. GitHub notifies the reviewer as well; approve under the workflow run's "Review deployments". If the announcement fails, the deploy still waits for approval. A `production` concurrency group lets only one deploy run at a time and never cancels a running one.
+- Any other failure in the pipeline, the privacy check or a release is posted to Discord by the separate `Failure notification` workflow, with the failed jobs and the run link. Runs from forks are not reported.
 
 ## What happens on the server
 
@@ -119,7 +120,7 @@ Create the environment `production` and restrict its deployment branches to `mai
 | `DEPLOY_SSH_TARGET` | `ssh://<deploy-user>@<tailnet address>:2222` |
 | `DISCORD_WEBHOOK_URL` | Discord channel webhook (optional) |
 
-Create a second environment, `notifications`, restricted to `main` and without required reviewers. Store only `DISCORD_WEBHOOK_URL` there, the same webhook again, so the approval request can be announced before the production secrets are released.
+Create a second environment, `notifications`, restricted to `main` and without required reviewers. Store only `DISCORD_WEBHOOK_URL` there, the same webhook again, so the approval request can be announced before the production secrets are released. The `Failure notification` workflow uses it as well.
 
 After the first push to `main`, set the three `pdf-searchengine-*` packages to public in GitHub Packages so the server can pull without credentials.
 
