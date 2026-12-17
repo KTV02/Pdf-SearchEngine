@@ -322,6 +322,64 @@ class PublicationTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn(b'synthetic-private-name', result.stdout + result.stderr)
 
+    def push_private_edition(self, url, delete_again=False):
+        """Run the installed pre-push hook the way Git does, without contacting a server."""
+        self.write('LICENSE-PRO.md', 'Synthetic private edition')
+        self.git('add', '--all')
+        self.assertEqual(self.git('commit', '-m', 'Add private part').returncode, 0)
+        if delete_again:
+            self.git('rm', '-q', 'LICENSE-PRO.md')
+            self.assertEqual(self.git('commit', '-m', 'Remove private part').returncode, 0)
+        tip = self.git('rev-parse', 'HEAD').stdout.decode().strip()
+        return subprocess.run([str(self.repo / '.git/privacy-hooks/pre-push'), 'origin', url], cwd=self.repo,
+                              input=f'refs/heads/x {tip} refs/heads/x {guard.ZERO}\n'.encode(), capture_output=True)
+
+    def test_private_edition_is_blocked_everywhere_without_a_configured_repository(self):
+        result = self.push_private_edition('https://github.com/example/private.git')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'private edition', result.stderr)
+
+    def test_private_edition_reaches_only_the_configured_repository(self):
+        self.git('config', 'privacy.privateRepository', 'Example/Private')
+        result = self.push_private_edition('https://github.com/example/public.git')
+        self.assertIn(b'private edition', result.stderr)
+        for url, allowed in [('https://github.com/example/private.git', True),
+                             ('git@github.com:example/private.git', True),
+                             ('https://github.com/example/private-fork.git', False),
+                             ('https://evil.example/github.com/example/private.git', False),
+                             (str(self.repo), False)]:
+            with self.subTest(url=url):
+                tip = self.git('rev-parse', 'HEAD').stdout.decode().strip()
+                result = subprocess.run([str(self.repo / '.git/privacy-hooks/pre-push'), 'origin', url],
+                                        input=f'refs/heads/x {tip} refs/heads/x {guard.ZERO}\n'.encode(),
+                                        cwd=self.repo, capture_output=True)
+                self.assertEqual(result.returncode == 0, allowed, result.stderr.decode())
+
+    def test_deleting_private_files_does_not_make_their_history_public(self):
+        result = self.push_private_edition('https://github.com/example/public.git', delete_again=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'private edition', result.stderr)
+
+    def test_public_ci_rejects_private_edition(self):
+        self.push_private_edition('https://github.com/example/public.git')
+        with mock.patch.dict(os.environ, GITHUB_ACTIONS='true', GITHUB_REPOSITORY='example/public'):
+            result = self.check('--history')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'private edition', result.stderr)
+
+    def test_local_t3_checkpoints_do_not_block_unrelated_pushes(self):
+        tree = self.git('write-tree').stdout.decode().strip()
+        sha = self.git('-c', 'user.name=Local tool', '-c', 'user.email=local@example.test',
+                       'commit-tree', tree, '-m', 'checkpoint').stdout.decode().strip()
+        self.git('update-ref', 'refs/t3/checkpoint/1', sha)
+        self.git('commit', '-m', 'Synthetic feature')
+        self.assertEqual(self.check('--history').returncode, 0)
+        # The same commit is still inspected as soon as it is itself pushed.
+        result = subprocess.run([str(self.repo / '.git/privacy-hooks/pre-push'), 'origin',
+                                 'https://github.com/example/public.git'], cwd=self.repo,
+                                input=f'{sha} {sha} refs/heads/x {guard.ZERO}\n'.encode(), capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+
     def test_missing_profile_blocks_hooks_unless_explicitly_allowed(self):
         self.git('config', '--unset', 'privacy.allowMissingProfile')
         result = self.git('commit', '--allow-empty', '-qm', 'Add reviewed publication controls')

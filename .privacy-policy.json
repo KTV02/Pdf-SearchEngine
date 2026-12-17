@@ -15,6 +15,10 @@
     ".privacy-policy.json",
     "LICENSE",
     "README.md",
+    "CONTRIBUTING.md",
+    "CLA.md",
+    "COMMERCIAL.md",
+    "THIRD_PARTY_NOTICES.md",
     "compose.yaml",
     "app/.dockerignore",
     "app/.env.example",
@@ -51,6 +55,18 @@
     "app/frontend/.dockerignore",
     "app/frontend/Dockerfile"
   ],
+  "private_paths": [
+    "app/backend/ai_*.py",
+    "app/frontend/ai.js",
+    "app/frontend/ai-*.js",
+    "app/frontend/ai*.css",
+    "app/tests/test_ai_*.py",
+    "app/pro/**",
+    "docs/pro/**",
+    "LICENSE-PRO.md",
+    "AGENTS.md",
+    "CLAUDE.md"
+  ],
   "historical_content_exceptions": [
     {
       "blob": "d4a3d67c5e6186f71686ff82bc3df1c770011e8a",
@@ -63,7 +79,8 @@
   "reviewed_public_values": [
     "KTV02",
     "PDFSEARCH_TRUSTED_PROXY_IP",
-    "PDFSEARCH_BIND_ADDRESS"
+    "PDFSEARCH_BIND_ADDRESS",
+    "terms and conditions"
   ],
   "reviewed_identity_commits": [
     "45aec3b9d1626aae982e47b3d4d8eaad99f55e08"
