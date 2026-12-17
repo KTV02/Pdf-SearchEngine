@@ -20,9 +20,8 @@ The project's own code is licensed as described in [README.md](README.md#license
 
 | Program | Licence | Use |
 | --- | --- | --- |
-| Ghostscript | AGPL-3.0 or commercial licence from Artifex | Compresses PDF pages, run as a separate process |
 | Poppler | GPL-2.0 or later | Page previews and text extraction, run as a separate process |
-| qpdf | Apache-2.0 | PDF processing |
+| qpdf | Apache-2.0 | Compresses PDF pages, run as a separate process |
 | Tesseract and its language data | Apache-2.0 | OCR |
 | nginx | BSD-2-Clause | Serves the frontend |
 | Python | PSF-2.0 | Runtime |

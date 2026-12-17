@@ -3,7 +3,7 @@ LABEL org.opencontainers.image.source="https://github.com/KTV02/Pdf-SearchEngine
 LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
 
 # Install system dependencies
-RUN apk add --no-cache poppler-utils tesseract-ocr tesseract-ocr-data-deu tesseract-ocr-data-eng tesseract-ocr-data-osd ghostscript qpdf glib libsm libxext libxrender curl iproute2 fontconfig font-dejavu libstdc++ libgcc
+RUN apk add --no-cache poppler-utils tesseract-ocr tesseract-ocr-data-deu tesseract-ocr-data-eng tesseract-ocr-data-osd qpdf glib libsm libxext libxrender curl iproute2 fontconfig font-dejavu libstdc++ libgcc
 
 # Set work directory
 WORKDIR /app

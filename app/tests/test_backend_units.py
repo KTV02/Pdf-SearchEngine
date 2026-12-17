@@ -1,6 +1,7 @@
 import io
 import logging
 import shutil
+import subprocess
 import threading
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -4048,8 +4049,23 @@ def test_google_drive_document_without_checksum_needs_a_unique_name(drive_index,
     assert drive_index.delete() == [("DELETE", f"/files/{drive_index.indexed_text()}")]
 
 
+@pytest.mark.parametrize("failure", [None, FileNotFoundError(), subprocess.CalledProcessError(2, "qpdf")])
+def test_page_compression_uses_qpdf_and_reports_failure(backend_module, monkeypatch, failure):
+    commands = []
+
+    def run(command, check):
+        commands.append(command)
+        assert check
+        if failure:
+            raise failure
+
+    monkeypatch.setattr(backend_module.subprocess, "run", run)
+    assert backend_module.compress_pdf_page("in.pdf", "out.pdf") is (failure is None)
+    assert [(command[0], command[-2:]) for command in commands] == [("qpdf", ["in.pdf", "out.pdf"])]
+
+
 def append_to_drive_document(drive_index, module, tmp_path, monkeypatch, task_id):
-    """Ghostscript is not in the test image: the PDFs are merged without compression."""
+    """qpdf is not in the test image: the PDFs are merged without compression."""
     import shutil
     monkeypatch.setattr(module, "prepare_pdf_for_merge", lambda path, **_kwargs: (path, []))
     monkeypatch.setattr(module, "compress_pdf", lambda source, target, **_kwargs: shutil.copyfile(source, target))
