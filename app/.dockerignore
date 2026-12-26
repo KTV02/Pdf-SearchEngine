@@ -30,6 +30,7 @@ tests/**
 !tests/test_email_processor_units.py
 !tests/test_infra_config.py
 !tests/test_integration_backend_api.py
+!tests/test_pdf_pages.py
 !tests/test_request_authorization.py
 !tests/test_remote_workers.py
 !tests/test_search_v2.py

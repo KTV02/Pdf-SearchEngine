@@ -6,7 +6,7 @@ The project's own code is licensed as described in [README.md](README.md#license
 
 | Licence | Packages |
 | --- | --- |
-| BSD | Flask, IMAPClient, itsdangerous, Jinja2, MarkupSafe, PyPDF2, Pygments, Werkzeug, Whoosh, click, idna, lxml, psutil, reportlab |
+| BSD | Flask, IMAPClient, itsdangerous, Jinja2, MarkupSafe, Pygments, Werkzeug, Whoosh, click, idna, lxml, psutil, pypdf, reportlab |
 | MIT or MIT-CMU | blinker, charset-normalizer, exceptiongroup, flask-cors, iniconfig, pdf2image, Pillow, pluggy, pytest, tomli, urllib3 |
 | Apache-2.0 | pytesseract, requests |
 | Apache-2.0 or BSD-2-Clause | packaging |

@@ -14,7 +14,7 @@ BYPASS_HEADERS = {"X-Test-Bypass": "unit-test-bypass-token-0123456789abcdef"}
 
 
 def write_blank_pdf(path):
-    from PyPDF2 import PdfWriter
+    from pypdf import PdfWriter
 
     path.parent.mkdir(parents=True, exist_ok=True)
     writer = PdfWriter()

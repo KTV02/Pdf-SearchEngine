@@ -1,6 +1,6 @@
 import time
 import psutil  # To monitor system resources
-from PyPDF2 import PdfReader, PdfWriter
+from pypdf import PdfReader, PdfWriter
 from pdf2image import convert_from_path
 from pytesseract import image_to_pdf_or_hocr, pytesseract, Output
 from io import BytesIO

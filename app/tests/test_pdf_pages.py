@@ -1,0 +1,87 @@
+"""Every page of a PDF keeps its own content, and the numbers on it can be found."""
+import pytest
+from indexing import build_index_document, extract_page_text, index_document_for_schema
+from pypdf import PdfReader
+from reportlab.pdfgen import canvas
+from test_backend_units import create_test_index, search_ids, write_text_pdf
+from test_search_v2 import one_page_pdf
+
+# PyPDF2 told readers apart by their address in memory. After the address was used
+# again, the result had a copy of an earlier page instead of the real one.
+MANY = 120
+
+
+def page_texts(path):
+    return [page.extract_text().strip() for page in PdfReader(str(path)).pages]
+
+
+def test_compressing_and_merging_keep_every_page(backend_module, tmp_path):
+    pdf = canvas.Canvas(str(tmp_path / "long.pdf"))
+    for number in range(MANY):
+        pdf.drawString(72, 720, f"Seite {number}")
+        pdf.showPage()
+    pdf.save()
+    backend_module.compress_pdf(str(tmp_path / "long.pdf"), str(tmp_path / "compressed.pdf"))
+    assert page_texts(tmp_path / "compressed.pdf") == [f"Seite {number}" for number in range(MANY)]
+
+    parts = [tmp_path / f"{number}.pdf" for number in range(MANY)]
+    for number, part in enumerate(parts):
+        write_text_pdf(part, f"Teil {number}")
+    backend_module.merge_pdf_files([str(part) for part in parts], str(tmp_path / "merged.pdf"))
+    assert page_texts(tmp_path / "merged.pdf") == [f"Teil {number}" for number in range(MANY)]
+
+
+def shown(*parts, gap=0):
+    """Text pieces with a gap between them, in thousandths of the font size, and no space character."""
+    # Two ones stand closer together in many fonts.
+    gaps = [gap - 74 if before[-1] == after[0] == "1" else gap for before, after in zip(parts, [*parts[1:], " "])]
+    return "[%s] TJ" % " ".join(f"({part}) {-space}" for part, space in zip(parts, gaps))
+
+
+def boxes(value, pitch):
+    return f" {pitch} 0 Td ".join(f"({char}) Tj" for char in value)
+
+
+def page_of(*lines):
+    content = " 0 -20 Td ".join(f"{line} 1 0 0 1 20 {700 - 20 * number} Tm" for number, line in enumerate(lines, 1))
+    return one_page_pdf(f"BT /F1 10 Tf 20 700 Td {content} ET".encode())
+
+
+@pytest.mark.parametrize("line, text", [
+    (shown(*"RE-2024-1100110022", gap=125), "RE-2024-1100110022"),
+    (shown(*"4711081511", gap=300), "4711081511"),
+    (boxes("DE89370400440532013000", 14.4), "DE89370400440532013000"),
+    (shown("740", "118", "265", "339", gap=200), "740118265339"),
+    (shown("01.", "02.", "2024", gap=167), "01.02.2024"),
+    # Columns, words and separate numbers stay apart.
+    (boxes("1234567", 20), "1 2 3 4 5 6 7"),
+    (shown("so", "ist", "es", "an", "12", "2024", gap=333), "so ist es an 12 2024"),
+    (shown("a", "b", "c", "und", "5", "kg", gap=333), "a b c und 5 kg"),
+    ("(4 7 1 1 0 8) Tj", "4 7 1 1 0 8"),
+])
+def test_text_with_gaps_keeps_values_together(tmp_path, line, text):
+    path = tmp_path / "gaps.pdf"
+    path.write_bytes(page_of(line))
+    assert extract_page_text(PdfReader(str(path)).pages[0]).split("\n")[0].strip() == text
+
+
+@pytest.mark.parametrize("version", [1, 2, 3])
+def test_long_numbers_are_found_in_every_index_format(backend_module, tmp_path, version):
+    numbers = {
+        "plain": ("(20240012345678901234567890) Tj", "20240012345678901234567890"),
+        "separators": ("(RE-2024/0012-3456789) Tj", "RE-2024/0012-3456789"),
+        "spaced": (shown(*"INV2024110011", gap=125), "INV2024110011"),
+        "boxes": (boxes("DE89370400440532013000", 14.4), "DE89370400440532013000"),
+        "groups": (shown("740", "118", "265", "339", gap=200), "740118265339"),
+        "amount": ("(1.234.567.890,12) Tj", "1.234.567.890,12"),
+    }
+    ix = create_test_index(backend_module, version)
+    with ix.writer() as writer:
+        for name, (line, _) in numbers.items():
+            path = tmp_path / f"{name}.pdf"
+            path.write_bytes(page_of("(Rechnung Nr.) Tj", line))
+            document = build_index_document(str(path), path.name, document_id=name)
+            writer.add_document(**index_document_for_schema(ix, document))
+    for name, (_, number) in numbers.items():
+        assert search_ids(backend_module, number) == [name]
+        assert search_ids(backend_module, f'"{number}"') == [name]

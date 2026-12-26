@@ -19,7 +19,8 @@ import whoosh.columns
 import whoosh.filedb.structfile
 import whoosh.formats
 import whoosh.index
-from PyPDF2 import PdfReader
+from pypdf import PdfReader
+from pypdf.errors import PdfReadError
 from whoosh.analysis import LowercaseFilter, RegexTokenizer
 from whoosh.fields import ID, KEYWORD, STORED, TEXT, Schema
 
@@ -410,7 +411,7 @@ PDF_MISSING_PAGES_MESSAGE = (
 
 
 def is_missing_pdf_pages_error(error):
-    return isinstance(error, KeyError) and str(error).strip("'\"") == "/Pages"
+    return isinstance(error, (KeyError, PdfReadError)) and "/Pages" in str(error)
 
 
 def format_pdf_read_error(error):
@@ -426,6 +427,49 @@ def pdf_missing_readable_page_tree(file_path):
         return False
     except Exception as e:
         return is_missing_pdf_pages_error(e)
+
+
+# Gaps in thousandths of the font size. Thin spaces within a number are smaller than
+# the first limit. Spaced-out characters, also in the boxes of a form, stay below the
+# second, unlike the columns of a table. pypdf takes 0.475 times the width of a space,
+# an argument of extract_text, as the smallest gap that is a space.
+_THIN_GAP, _WIDE_GAP = (round(limit / 0.475) for limit in (210, 950))
+_NUMBER_GAP = re.compile(r"\d[.,/'’-]? [.,/'’-]?\d")
+_SPACED_OUT = re.compile(r"(?<!\S)\w \w \w(?!\S)")
+
+
+def extract_page_text(page):
+    """
+    The text of a PDF page. pypdf also returns a space for a small gap, so that nobody
+    would find the number `12 345 678` or `4 7 1 1 0 8`. Where the text could contain
+    such a value, read the page again without these gaps to see what belongs together.
+    """
+    text = page.extract_text() or ""
+    if _NUMBER_GAP.search(text) or _SPACED_OUT.search(text):
+        text = _close_gaps(text, page.extract_text(space_width=_THIN_GAP) or "", in_numbers=True)
+    if _SPACED_OUT.search(text):
+        text = _close_gaps(text, page.extract_text(space_width=_WIDE_GAP) or "", in_numbers=False)
+    return text
+
+
+def _close_gaps(text, wide, in_numbers):
+    """Remove the spaces that split a value in `text` and that `wide` does not have."""
+    places = [place for place, char in enumerate(text) if not char.isspace()]
+    words = wide.split()
+    if "".join(words) != "".join(text[place] for place in places):
+        return text
+    closed = set()
+    start = 0
+    for word in words:
+        word_places = places[start:start + len(word)]
+        start += len(word)
+        gaps = [place + 1 for place, after in zip(word_places, word_places[1:]) if after == place + 2]
+        # In spaced-out print most characters stand alone. Kerning can join a few of them.
+        if sum(map(str.isalnum, word)) >= 5 and 3 * len(gaps) >= 2 * (len(word) - 1):
+            closed.update(gaps)
+        elif in_numbers:
+            closed.update(gap for gap in gaps if _NUMBER_GAP.search(text, max(gap - 2, 0), gap + 3))
+    return "".join(char for place, char in enumerate(text) if place not in closed or char != " ")
 
 
 def searchable_title_text(file_title):
@@ -476,7 +520,7 @@ def build_index_document(
             hash_complete = True
             continue
         try:
-            content = page.extract_text() or ""
+            content = extract_page_text(page)
         except Exception as e:
             logger.warning(f"Text extraction failed on page {page_num + 1} of {file_path}: {e}")
             content = ""  # fallback so indexing continues
@@ -532,7 +576,7 @@ def calculate_text_hash(file_path):
                 if not hasattr(page, "extract_text"):
                     logger.warning(f"Skipping non-standard page object at index {i} in {file_path}")
                     continue
-                content = page.extract_text() or ""
+                content = extract_page_text(page)
                 hash_sha256.update(content.encode("utf-8", errors="replace"))
             except Exception as e:
                 logger.warning(f"Failed to extract text from page {i + 1} in {file_path}: {e}")

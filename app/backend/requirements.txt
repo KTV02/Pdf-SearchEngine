@@ -1,7 +1,7 @@
 Flask
 flask-cors
 whoosh
-PyPDF2
+pypdf
 pytesseract
 pdf2image
 Pillow
