@@ -21,6 +21,7 @@ import whoosh.formats
 import whoosh.index
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
+from pypdf.generic import NameObject
 from whoosh.analysis import LowercaseFilter, RegexTokenizer
 from whoosh.fields import ID, KEYWORD, STORED, TEXT, Schema
 
@@ -450,6 +451,24 @@ def pdf_missing_readable_page_tree(file_path):
 _THIN_GAP, _WIDE_GAP = (round(limit / 0.475) for limit in (210, 950))
 _NUMBER_GAP = re.compile(r"\d[.,/'’-]? [.,/'’-]?\d")
 _SPACED_OUT = re.compile(r"(?<!\S)\w \w \w(?!\S)")
+# The invisible font of Tesseract has a table that translates each of the 65,536
+# characters to itself. pypdf reads it again for every page, and that takes 15 times as
+# long as the text. Without the table, it takes the characters as they are.
+_IDENTITY_TABLE = re.compile(rb"beginbfrange\s*<0000>\s*<FFFF>\s*<0000>\s*endbfrange", re.IGNORECASE)
+
+
+def _fonts_with_identity_table(page):
+    fonts = {}  # A font can have several names on a page.
+    try:
+        for font in page["/Resources"]["/Font"].values():
+            font = font.get_object()
+            if font.get("/Encoding") == "/Identity-H" and "/ToUnicode" in font:
+                table = font["/ToUnicode"].get_data()
+                if table.count(b"beginbf") == 1 and _IDENTITY_TABLE.search(table):
+                    fonts[id(font)] = font
+    except Exception:
+        pass  # Damaged, or without fonts. pypdf knows what to do with such a page.
+    return fonts.values()
 
 
 def extract_page_text(page):
@@ -458,12 +477,17 @@ def extract_page_text(page):
     would find the number `12 345 678` or `4 7 1 1 0 8`. Where the text could contain
     such a value, read the page again without these gaps to see what belongs together.
     """
-    text = page.extract_text() or ""
-    if _NUMBER_GAP.search(text) or _SPACED_OUT.search(text):
-        text = _close_gaps(text, page.extract_text(space_width=_THIN_GAP) or "", in_numbers=True)
-    if _SPACED_OUT.search(text):
-        text = _close_gaps(text, page.extract_text(space_width=_WIDE_GAP) or "", in_numbers=False)
-    return text
+    tables = [(font, font.pop("/ToUnicode")) for font in _fonts_with_identity_table(page)]
+    try:
+        text = page.extract_text() or ""
+        if _NUMBER_GAP.search(text) or _SPACED_OUT.search(text):
+            text = _close_gaps(text, page.extract_text(space_width=_THIN_GAP) or "", in_numbers=True)
+        if _SPACED_OUT.search(text):
+            text = _close_gaps(text, page.extract_text(space_width=_WIDE_GAP) or "", in_numbers=False)
+        return text
+    finally:
+        for font, table in tables:  # The caller may save the page, and viewers need the table.
+            font[NameObject("/ToUnicode")] = table
 
 
 def _close_gaps(text, wide, in_numbers):
