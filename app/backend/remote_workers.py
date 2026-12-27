@@ -32,8 +32,9 @@ from whoosh.util.filelock import try_for
 
 logger = logging.getLogger(__name__)
 
-# Bump on incompatible changes of the HTTP protocol between server and worker.
-WORKER_PROTOCOL_VERSION = 1
+# Bump on incompatible changes of the HTTP protocol between server and worker,
+# and when the server would refuse the index that an older worker builds.
+WORKER_PROTOCOL_VERSION = 2
 # Request header with the `lease` of the claimed job.
 WORKER_LEASE_HEADER = "X-Worker-Lease"
 # A worker counts as online if its last heartbeat is younger than this.

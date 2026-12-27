@@ -1,12 +1,13 @@
 """Format and ranking regressions using real indexes and the public search route."""
+import time
 from pathlib import Path
 
 import pytest
 from whoosh import index
 
 from indexing import (
-    PAGE_ENDS_FIELD, build_index_document, create_index_schema, has_search_v2, index_document_for_schema,
-    pdf_missing_readable_page_tree,
+    _UNLIMITED_ANALYZER, PAGE_ENDS_FIELD, build_index_document, create_index_schema, has_search_v2,
+    index_document_for_schema, open_index, pdf_missing_readable_page_tree,
 )
 from test_backend_units import create_test_index, search_ids, write_text_pdf
 
@@ -452,3 +453,25 @@ def test_pdf_without_page_tree_is_indexed_by_its_name(tmp_path):
     assert "Beispieltext" in document["content"] and document["years"] == "2024"
     path.write_bytes(b"no PDF")
     assert not pdf_missing_readable_page_tree(str(path))
+
+
+def test_long_rows_of_numbers_do_not_block_indexing(tmp_path):
+    schema = create_index_schema()
+    for field in ("title", "content"):
+        schema[field].analyzer = _UNLIMITED_ANALYZER
+    index.create_in(str(tmp_path), schema)
+    ix = open_index(str(tmp_path))
+    row = ",".join(["111"] * 50_000)
+    longest = "'".join(["123"] * 40) + ".56"  # The limit does not reach real numbers,
+    identifier = "1234567890" * 20  # and digits without separators have none.
+    started = time.monotonic()
+    with ix.writer() as writer:
+        writer.add_document(**index_document_for_schema(ix, {
+            "id": "row", "title": "row", "path": "/row",
+            "content": f"{row} {longest} {identifier} 1.234.567,89 01.02.2024", "years": ""}))
+    assert time.monotonic() - started < 20  # Two minutes without the limit.
+    ix = index.open_dir(str(tmp_path))
+    assert ix.schema["content"].analyzer == create_index_schema()["content"].analyzer
+    with ix.searcher() as searcher:
+        words = {word.decode() for word in searcher.lexicon("content")}
+    assert {"111", longest, identifier, "1.234.567,89", "01.02.2024"} <= words

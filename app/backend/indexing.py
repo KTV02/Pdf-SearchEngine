@@ -40,15 +40,25 @@ CLOUD_FILE_CHECKSUM_FIELD = "file_md5"
 
 
 # Content and title use the same positions. Numeric tokens keep dotted dates
-# and decimals together, even with a thousands separator before the cents.
+# and decimals together, even with a thousands separator before the cents. The
+# limit of these groups keeps the time linear: a page can be one long row of
+# them. It is far above every real number, and plain digits have no limit.
 TOKEN_PATTERN = (
-    r"(?<![^\W_])(?:\d{1,3}(?:[,.'’]\d{3})+[.,]\d{2}|"
+    r"(?<![^\W_])(?:\d{1,3}(?:[,.'’]\d{3}){1,40}[.,]\d{2}|"
     r"\d+(?:\.\d+)+(?:,\d{2})?|\d+,\d{2})(?![^\W_])|[^\W_]+"
 )
 RECALL_FIELDS = {"content": "content_recall", "title": "title_recall"}
 PAGE_ENDS_FIELD = "page_ends"
 FILE_HASH_FIELD = "file_sha256"
 TEXT_GROUP_FIELD = "text_group"
+
+
+def text_analyzer(pattern=TOKEN_PATTERN):
+    return RegexTokenizer(pattern) | LowercaseFilter()
+
+
+# An index keeps the analyzer that it was created with. This one had no limit.
+_UNLIMITED_ANALYZER = text_analyzer(TOKEN_PATTERN.replace("{1,40}", "+"))
 
 
 def create_index_schema(version=INDEX_FORMAT_VERSION):
@@ -61,9 +71,8 @@ def create_index_schema(version=INDEX_FORMAT_VERSION):
         CLOUD_FILE_CHECKSUM_FIELD: STORED(),
     }
     if version in (2, 3):
-        analyzer = RegexTokenizer(TOKEN_PATTERN) | LowercaseFilter()
         for field in RECALL_FIELDS:
-            fields[field] = TEXT(stored=True, analyzer=analyzer)
+            fields[field] = TEXT(stored=True, analyzer=text_analyzer())
         for field in RECALL_FIELDS.values():
             fields[field] = KEYWORD()
         fields[PAGE_ENDS_FIELD] = STORED()
@@ -258,13 +267,18 @@ def index_document_for_schema(ix, document):
 def open_index(index_dir):
     """
     Opens an existing index. An index created by an older version gets the stored
-    fields added since then, so documents written to it keep them.
+    fields added since then, so documents written to it keep them, and the
+    current limit for groups of digits.
     """
     ix = whoosh.index.open_dir(index_dir)
-    if CLOUD_FILE_CHECKSUM_FIELD in ix.schema.names():
+    unlimited = [name for name, field in ix.schema.items() if field.analyzer == _UNLIMITED_ANALYZER]
+    if CLOUD_FILE_CHECKSUM_FIELD in ix.schema and not unlimited:
         return ix
     schema = copy.deepcopy(ix.schema)
-    schema.add(CLOUD_FILE_CHECKSUM_FIELD, STORED())
+    if CLOUD_FILE_CHECKSUM_FIELD not in schema:
+        schema.add(CLOUD_FILE_CHECKSUM_FIELD, STORED())
+    for name in unlimited:
+        schema[name].analyzer = text_analyzer()
     return whoosh.index.open_dir(index_dir, schema=schema)
 
 
