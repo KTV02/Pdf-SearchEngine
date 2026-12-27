@@ -436,8 +436,8 @@ def format_pdf_read_error(error):
 
 def pdf_missing_readable_page_tree(file_path):
     try:
-        reader = PdfReader(file_path)
-        len(reader.pages)
+        with open(file_path, "rb") as source:  # With the path, pypdf loads the whole file.
+            len(PdfReader(source).pages)
         return False
     except Exception as e:
         return is_missing_pdf_pages_error(e)

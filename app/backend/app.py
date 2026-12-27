@@ -61,7 +61,6 @@ import shutil
 import zipfile
 import re
 import logging
-from contextlib import contextmanager
 from functools import lru_cache, wraps
 from werkzeug.exceptions import HTTPException
 from werkzeug.wsgi import ClosingIterator
@@ -291,6 +290,10 @@ PDF_PAGE_WORK = threading.BoundedSemaphore(2)
 LOW_DATA_RENDER_LOCK = threading.Lock()
 DOCUMENT_PATH_CACHE_LOCK = threading.Lock()
 LOW_DATA_PREVIEW_CACHE_FOLDER = os.path.join(TMP_FOLDER, "preview-cache")
+# Finished pages of documents whose OCR was interrupted, for example by a pause, a
+# restart or an error. An index name cannot start with a dot.
+OCR_PAGES_FOLDER = os.path.join(TMP_FOLDER, ".ocr-pages")
+OCR_PAGES_KEEP_SECONDS = 14 * 24 * 60 * 60
 os.makedirs(LOW_DATA_PREVIEW_CACHE_FOLDER, exist_ok=True)
 
 INDEX_CONFIG_FILENAME = "index_config.json"
@@ -3140,6 +3143,8 @@ def provider_documents_root(index_name, cloud, connection):
 
 
 PROVIDER_SYNC_MANIFEST_SAVE_SECONDS = 60
+CLOUD_INDEX_CHECKPOINT_SECONDS = 60
+CLOUD_INDEX_CHECKPOINT_DOCUMENTS = 25
 MAX_CONSECUTIVE_CLOUD_DOWNLOAD_FAILURES = 3
 
 
@@ -4708,7 +4713,8 @@ def await_coordinator_job_api(
             index_name=index_name,
             coordinator=public_status,
         )
-        time.sleep(coordinator_sleep_seconds(status))
+        with task_queue.at_rest(index_name):  # Tasks save their work before they wait here.
+            time.sleep(coordinator_sleep_seconds(status))
 
         if status.get("job_id"):
             status = coordinator_call("poll_task_job", task_id, default=None)
@@ -4793,7 +4799,8 @@ def await_coordinator_open(
             index_name=index_name,
             coordinator=public_status,
         )
-        time.sleep(coordinator_sleep_seconds(status))
+        with task_queue.at_rest(index_name):  # Tasks save their work before they wait here.
+            time.sleep(coordinator_sleep_seconds(status))
 
 
 def wait_before_indexing_task(index_name, task_id, job_type, pause_state=None, result_updates=None):
@@ -4834,6 +4841,7 @@ def pause_indexing_batch(
     remaining_files,
     durations=None,
     pause_state=None,
+    before_pause=None,
 ):
     should_pause, status, estimated_seconds = should_pause_indexing_batch(
         remaining_files,
@@ -4845,6 +4853,8 @@ def pause_indexing_batch(
 
     result_updates = build_coordinator_result(status, remaining_files, estimated_seconds)
     if should_pause:
+        if before_pause:
+            before_pause()
         state = dict(pause_state or {})
         state.setdefault("job_type", job_type)
         state.update({
@@ -4917,6 +4927,7 @@ def release_current_job_and_wait_for_resume(
 
 storage_config_lock = threading.Lock()
 backup_job_lock = threading.Lock()
+INCOMPLETE_BACKUP_PREFIX = "incomplete-"
 backup_scheduler_lock = threading.Lock()
 backup_scheduler_thread = None
 
@@ -5099,24 +5110,11 @@ def backup_ignore_patterns(_directory, names):
     ignored = []
     for name in names:
         if (name.endswith("WRITELOCK") or name == "MAIN_WRITELOCK" or name.endswith(".tmp")
-                or name == REMOTE_WORKER_STAGING_DIRNAME):
+                or name == REMOTE_WORKER_STAGING_DIRNAME
+                # Settings that are being saved. The file is renamed a moment later.
+                or (name.startswith(".") and name.endswith(".json"))):
             ignored.append(name)
     return ignored
-
-
-@contextmanager
-def acquire_index_locks_for_backup():
-    lock_names = unique_valid_index_names(discover_indices())
-    locks = []
-    try:
-        for index_name in sorted(lock_names):
-            lock = task_queue.get_lock(index_name)
-            lock.acquire()
-            locks.append(lock)
-        yield
-    finally:
-        for lock in reversed(locks):
-            lock.release()
 
 
 def copy_backup_source(source_path, destination_path):
@@ -5130,59 +5128,77 @@ def copy_backup_source(source_path, destination_path):
 
 
 def prune_backup_snapshots(target_folder, retention_count):
-    snapshots = []
-    for name in os.listdir(target_folder):
-        path = os.path.join(target_folder, name)
-        if name.startswith("pdfsearch-") and os.path.isdir(path):
-            snapshots.append((name, path))
-
-    snapshots.sort(reverse=True)
-    pruned = []
-    for name, path in snapshots[retention_count:]:
-        shutil.rmtree(path)
-        pruned.append(name)
+    """
+    Keep the newest complete snapshots and delete everything older. A snapshot
+    without a manifest was interrupted, so it does not count as one of them.
+    """
+    names = sorted((name for name in os.listdir(target_folder)
+                    if name.startswith("pdfsearch-") and os.path.isdir(os.path.join(target_folder, name))),
+                   reverse=True)
+    complete = [name for name in names if os.path.isfile(os.path.join(target_folder, name, "manifest.json"))]
+    if len(complete) < retention_count:
+        return []
+    pruned = [name for name in names if name < complete[retention_count - 1]]
+    for name in pruned:
+        shutil.rmtree(os.path.join(target_folder, name))
     return pruned
 
 
-def create_backup_snapshot(backup_config, trigger):
+def write_backup_manifest(folder, manifest):
+    with open(os.path.join(folder, "manifest.json"), "w") as f:
+        json.dump(manifest, f, indent=4)
+
+
+def create_backup_snapshot(backup_config, trigger, on_start=None):
+    """
+    Copy everything while no task changes an index. Calls `on_start` when that is the
+    case. The snapshot gets its name only when it is complete.
+    """
     sources = build_backup_sources(backup_config)
     target_folder = validate_backup_target(backup_config.get("target_folder"), sources)
     os.makedirs(target_folder, exist_ok=True)
+    # What a stopped server left behind. Only one backup runs at a time.
+    for name in os.listdir(target_folder):
+        if name.startswith(INCOMPLETE_BACKUP_PREFIX):
+            shutil.rmtree(os.path.join(target_folder, name), ignore_errors=True)
 
-    timestamp = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
-    snapshot_dir = os.path.join(target_folder, f"pdfsearch-{timestamp}")
-    if os.path.exists(snapshot_dir):
-        snapshot_dir = os.path.join(target_folder, f"pdfsearch-{timestamp}-{uuid.uuid4().hex[:8]}")
-    os.makedirs(snapshot_dir)
-
-    manifest = {
-        "created_at": datetime.utcnow().isoformat() + "Z",
-        "trigger": trigger,
-        "snapshot_path": snapshot_dir,
-        "storage": get_active_storage_config(),
-        "sources": [],
-        "pruned_snapshots": []
-    }
-
-    with acquire_index_locks_for_backup():
-        for label, source_path in sources:
-            destination_path = os.path.join(snapshot_dir, label)
-            copied_type = copy_backup_source(source_path, destination_path)
-            manifest["sources"].append({
-                "label": label,
-                "source": source_path,
-                "destination": destination_path,
-                "type": copied_type
-            })
+    with task_queue.all_at_rest(unique_valid_index_names(discover_indices())):
+        if on_start:
+            on_start()
+        name = f"pdfsearch-{datetime.utcnow().strftime('%Y%m%dT%H%M%SZ')}"
+        if os.path.exists(os.path.join(target_folder, name)):
+            name = f"{name}-{uuid.uuid4().hex[:8]}"
+        snapshot_dir = os.path.join(target_folder, name)
+        incomplete_dir = os.path.join(target_folder, f"{INCOMPLETE_BACKUP_PREFIX}{name}")
+        manifest = {
+            "created_at": datetime.utcnow().isoformat() + "Z",
+            "trigger": trigger,
+            "snapshot_path": snapshot_dir,
+            "storage": get_active_storage_config(),
+            "sources": [],
+            "pruned_snapshots": []
+        }
+        try:
+            os.makedirs(incomplete_dir)
+            for label, source_path in sources:
+                copied_type = copy_backup_source(source_path, os.path.join(incomplete_dir, label))
+                manifest["sources"].append({
+                    "label": label,
+                    "source": source_path,
+                    "destination": os.path.join(snapshot_dir, label),
+                    "type": copied_type
+                })
+            write_backup_manifest(incomplete_dir, manifest)
+            os.rename(incomplete_dir, snapshot_dir)
+        except BaseException:
+            shutil.rmtree(incomplete_dir, ignore_errors=True)
+            raise
 
     manifest["pruned_snapshots"] = prune_backup_snapshots(
         target_folder,
         backup_config.get("retention_count", 7)
     )
-
-    manifest_path = os.path.join(snapshot_dir, "manifest.json")
-    with open(manifest_path, "w") as f:
-        json.dump(manifest, f, indent=4)
+    write_backup_manifest(snapshot_dir, manifest)
 
     return manifest
 
@@ -5196,8 +5212,10 @@ def perform_backup_task(task_id, trigger="manual"):
 
     try:
         backup_config = get_backup_config()
-        update_task_status(task_id, "processing", message="Creating storage backup...")
-        manifest = create_backup_snapshot(backup_config, trigger)
+        # A restart may interrupt the waiting. The scheduler starts the backup again.
+        update_task_status(task_id, "waiting", message="Waiting until all indexes can be copied...")
+        manifest = create_backup_snapshot(backup_config, trigger, on_start=lambda: update_task_status(
+            task_id, "processing", message="Creating storage backup..."))
         message = f"Backup completed: {manifest['snapshot_path']}"
         update_backup_run_state("done", message, task_id, manifest["snapshot_path"])
         update_task_status(task_id, "done", message="Backup completed.", result={
@@ -6309,6 +6327,20 @@ def scan_uploaded_file_for_task(file_path, filename, task_id, index_name):
     return True
 
 
+def ocr_pages_folder(file_hash, text_only=False):
+    """Where the OCR of a file keeps its finished pages until the document is indexed."""
+    return os.path.join(OCR_PAGES_FOLDER, f"{file_hash}-text" if text_only else file_hash)
+
+
+def remove_old_ocr_pages():
+    """Pages of documents that nobody finished, for example because the file was deleted."""
+    if not os.path.isdir(OCR_PAGES_FOLDER):
+        return
+    for entry in os.scandir(OCR_PAGES_FOLDER):
+        if time.time() - entry.stat().st_mtime > OCR_PAGES_KEEP_SECONDS:
+            shutil.rmtree(entry.path, ignore_errors=True)
+
+
 def prepare_pdf_for_merge(file_path, coordinator_task_id=None):
     processed_path = file_path
     generated_paths = []
@@ -7263,7 +7295,13 @@ def list_cloud_pdf_files(index_name, config=None):
     return pdf_files
 
 
-def prepare_cloud_pdf_for_indexing(file_path, task_id=None):
+class BackupWaiting(Exception):
+    """A backup waits for the index. The document continues at the same page afterwards."""
+
+    coordinator_pause_requested = True
+
+
+def prepare_cloud_pdf_for_indexing(file_path, task_id=None, index_name=None):
     if pdf_missing_readable_page_tree(file_path):
         logger.warning(
             "Skipping cloud OCR for PDF without a readable page tree: %s: %s",
@@ -7275,13 +7313,28 @@ def prepare_cloud_pdf_for_indexing(file_path, task_id=None):
     if is_pdf_searchable(file_path):
         return file_path, []
 
-    should_pause = make_coordinator_pause_checker(task_id)
+    check_coordinator = make_coordinator_pause_checker(task_id)
+
+    def should_pause():
+        if check_coordinator:
+            check_coordinator()
+        if index_name and task_queue.backup_asks():
+            raise BackupWaiting()
+
     tmp_index_path = os.path.join(TMP_FOLDER, "cloud-sync")
     os.makedirs(tmp_index_path, exist_ok=True)
     ocr_output_path = os.path.join(tmp_index_path, f"{uuid.uuid4().hex}_cloud_ocr.pdf")
     try:
-        convert_pdf_to_searchable(file_path, ocr_output_path, should_pause=should_pause)
+        # Only the text goes into the index. The preview shows the file from the cloud.
+        convert_pdf_to_searchable(file_path, ocr_output_path, should_pause=should_pause, text_only=True,
+                                  pages_dir=ocr_pages_folder(calculate_file_hash(file_path), text_only=True))
     except Exception as e:
+        try:
+            os.remove(ocr_output_path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning("Failed to remove interrupted cloud OCR output", exc_info=True)
         if is_missing_pdf_pages_error(e):
             logger.warning(
                 "Skipping cloud OCR for PDF without a readable page tree: %s: %s",
@@ -7413,7 +7466,9 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
         raise ValueError("Index has no cloud source configured")
 
     validate_index_config_for_save(config)
-    provider_sync_result = sync_cloud_provider_to_local(index_name, config)
+    remove_old_ocr_pages()
+    with task_queue.at_rest(index_name):  # Downloads only change the cloud folder.
+        provider_sync_result = sync_cloud_provider_to_local(index_name, config)
     if (task_status.get(task_id) or {}).get("status") == CLOUD_DOWNLOAD_TASK_STATUS:
         update_task_status(
             task_id,
@@ -7478,6 +7533,43 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
     metadata_changed = False
     writer = None
     cloud_index_coordinator_started = False
+
+    downloaded = set((provider_sync_result or {}).get("downloaded_files") or [])
+    completed_downloads = []
+    indexed_hashes = []
+    last_checkpoint = time.monotonic()
+    indexed_since_checkpoint = 0
+
+    def checkpoint():
+        nonlocal writer, metadata_changed, indexed_since_checkpoint, last_checkpoint
+        # A restart must never see a provider entry as finished before it is searchable.
+        if writer is not None:
+            writer.commit()
+            writer = None
+            metadata_changed = True
+        if metadata_changed:
+            save_document_metadata(index_name, metadata_payload)
+            metadata_changed = False
+        if completed_downloads:
+            finish_provider_index_update(
+                {**provider_sync_result, "downloaded_files": completed_downloads}, failed_files,
+            )
+            completed_downloads.clear()
+        while indexed_hashes:
+            shutil.rmtree(ocr_pages_folder(indexed_hashes.pop(), text_only=True), ignore_errors=True)
+        indexed_since_checkpoint = 0
+        last_checkpoint = time.monotonic()
+
+    def cloud_pause_state(remaining_files):
+        return {
+            "job_type": CLOUD_INDEX_JOB_TYPE,
+            "phase": "remaining_documents",
+            "index_name": index_name,
+            "reason": reason,
+            "remaining_files": remaining_files,
+            # A rebuild or verification saves its own state.
+            "keep_until_finished": manage_coordinator,
+        }
 
     def ensure_writer():
         nonlocal writer
@@ -7544,7 +7636,13 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
             metadata_documents.pop(metadata.get("id"), None)
             removed_files.append(metadata.get("virtual_path") or metadata.get("title"))
 
-        for position, cloud_file in enumerate(cloud_files):
+        if missing_cloud_documents:
+            checkpoint()
+
+        position = 0
+        while position < len(cloud_files):
+            cloud_file = cloud_files[position]
+            position += 1
             started_at = time.monotonic()
             relative_path = cloud_file["relative_path"]
             file_path = cloud_file["path"]
@@ -7568,6 +7666,8 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                     and existing_metadata.get("file_hash") == file_hash
                     and existing_metadata.get("size") == stat_payload["size"]
                 ):
+                    if relative_path in downloaded:
+                        completed_downloads.append(relative_path)
                     if update_metadata_file_stat(existing_metadata, stat_payload):
                         metadata_changed = True
                     unchanged_files.append(build_cloud_virtual_path(index_name, relative_path, config))
@@ -7575,10 +7675,11 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
 
                 remaining_files = [
                     item["path"]
-                    for item in cloud_files[position:]
+                    for item in cloud_files[position - 1:]
                 ]
                 start_cloud_indexing_coordinator(relative_path, remaining_files)
-                index_source_path, cleanup_paths = prepare_cloud_pdf_for_indexing(file_path, task_id=task_id)
+                index_source_path, cleanup_paths = prepare_cloud_pdf_for_indexing(
+                    file_path, task_id=task_id, index_name=index_name)
                 document_id = make_cloud_document_id(index_name, relative_path)
                 index_document = build_index_document(
                     index_source_path,
@@ -7626,14 +7727,34 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                     file_hash=file_hash,
                     file_info_path=file_path,
                 )
-                metadata_changed = True
+                indexed_since_checkpoint += 1
+                indexed_hashes.append(file_hash)
+                if relative_path in downloaded:
+                    completed_downloads.append(relative_path)
 
                 if existing_metadata:
                     updated_files.append(build_cloud_virtual_path(index_name, relative_path, config))
                 else:
                     added_files.append(build_cloud_virtual_path(index_name, relative_path, config))
-            except CoordinatorPauseRequested:
-                raise
+            except BackupWaiting:
+                checkpoint()
+                started_at = None
+                position -= 1
+                task_queue.let_backup_run(index_name)
+                continue
+            except CoordinatorPauseRequested as pause:
+                checkpoint()
+                started_at = None  # Exclude the wait from processing time estimates.
+                position -= 1  # Retry the interrupted PDF after the coordinator grants a new lease.
+                estimate = estimate_remaining_indexing_seconds(len(remaining_files), durations)
+                release_current_job_and_wait_for_resume(
+                    index_name, task_id, CLOUD_INDEX_JOB_TYPE, pause.status, remaining_files, estimate,
+                    cloud_pause_state(remaining_files),
+                    build_coordinator_result(pause.status, remaining_files, estimate),
+                    "Cloud OCR paused by the coordinator.",
+                    "Coordinator cleared. Retrying the interrupted cloud document...",
+                )
+                continue
             except Exception as e:
                 logger.error("Failed to sync cloud file %s: %s", file_path, e, exc_info=True)
                 failed_files.append(relative_path)
@@ -7645,11 +7766,19 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                             os.remove(cleanup_path)
                         except OSError:
                             logger.warning("Failed to remove cloud sync temporary file %s", cleanup_path, exc_info=True)
-                durations.append(time.monotonic() - started_at)
+                if started_at is not None:
+                    durations.append(time.monotonic() - started_at)
+
+            if (indexed_since_checkpoint >= CLOUD_INDEX_CHECKPOINT_DOCUMENTS
+                    or time.monotonic() - last_checkpoint >= CLOUD_INDEX_CHECKPOINT_SECONDS):
+                checkpoint()
+            if task_queue.backup_asks():
+                checkpoint()
+                task_queue.let_backup_run(index_name)
 
             remaining_files = [
                 item["path"]
-                for item in cloud_files[position + 1:]
+                for item in cloud_files[position:]
             ]
             if cloud_index_coordinator_started or not manage_coordinator:
                 pause_indexing_batch(
@@ -7658,23 +7787,11 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                     CLOUD_INDEX_JOB_TYPE,
                     remaining_files,
                     durations=durations,
-                    pause_state={
-                        "job_type": CLOUD_INDEX_JOB_TYPE,
-                        "phase": "remaining_documents",
-                        "index_name": index_name,
-                        "reason": reason,
-                        "remaining_files": remaining_files,
-                        # A rebuild or verification saves its own state.
-                        "keep_until_finished": manage_coordinator,
-                    },
+                    before_pause=checkpoint,
+                    pause_state=cloud_pause_state(remaining_files),
                 )
 
-        if writer:
-            writer.commit()
-            writer = None
-        if metadata_changed or added_files or updated_files or removed_files or deduplicated_files:
-            save_document_metadata(index_name, metadata_payload)
-        finish_provider_index_update(provider_sync_result, failed_files)
+        checkpoint()
     except Exception:
         if writer:
             try:
@@ -7995,6 +8112,7 @@ def process_single_file(file_path, index_name, ix=None, writer=None, coordinator
         raise FileNotFoundError(f"File not found: {file_path}")
 
     original_file_path = file_path
+    ocr_pages = None
     should_pause = make_coordinator_pause_checker(coordinator_task_id)
     if should_pause:
         should_pause()
@@ -8009,8 +8127,9 @@ def process_single_file(file_path, index_name, ix=None, writer=None, coordinator
             ocr_dir = os.path.join(work_dir, "ocr")
             os.mkdir(ocr_dir)
             ocr_output = os.path.join(ocr_dir, "document.pdf")
+            ocr_pages = ocr_pages_folder(calculate_file_hash(file_path))
             try:
-                convert_pdf_to_searchable(file_path, ocr_output, should_pause=should_pause)
+                convert_pdf_to_searchable(file_path, ocr_output, should_pause=should_pause, pages_dir=ocr_pages)
                 file_path = ocr_output
             except CoordinatorPauseRequested:
                 raise
@@ -8030,6 +8149,8 @@ def process_single_file(file_path, index_name, ix=None, writer=None, coordinator
         if should_pause:
             should_pause()
         final_path = move_with_unique_name(compressed_path, pdf_index_folder)
+    if ocr_pages:
+        shutil.rmtree(ocr_pages, ignore_errors=True)
 
     try:
         # Step 4: Index it (shared or single writer)
@@ -8587,21 +8708,22 @@ def is_pdf_searchable(pdf_path):
     Check if a PDF is already searchable. Bypass owner restrictions if needed.
     """
     try:
-        reader = PdfReader(pdf_path)
+        with open(pdf_path, "rb") as source:  # With the path, pypdf loads the whole file.
+            reader = PdfReader(source)
 
-        if reader.is_encrypted:
-            try:
-                # Attempt to decrypt the file with an empty string
-                reader.decrypt("")
-                logger.info(f"PDF '{pdf_path}' was owner-encrypted but successfully decrypted.")
-            except Exception as e:
-                logger.warning(f"Failed to decrypt PDF '{pdf_path}': {e}")
-                return False  # Treat as not searchable if decryption fails
+            if reader.is_encrypted:
+                try:
+                    # Attempt to decrypt the file with an empty string
+                    reader.decrypt("")
+                    logger.info(f"PDF '{pdf_path}' was owner-encrypted but successfully decrypted.")
+                except Exception as e:
+                    logger.warning(f"Failed to decrypt PDF '{pdf_path}': {e}")
+                    return False  # Treat as not searchable if decryption fails
 
-        # Check if text can be extracted from any page
-        for page in reader.pages:
-            if page.extract_text():
-                return True  # PDF is searchable
+            # Check if text can be extracted from any page
+            for page in reader.pages:
+                if page.extract_text():
+                    return True  # PDF is searchable
     except Exception as e:
         logger.error(f"Error checking PDF readability: {e}")
     return False  # PDF is not searchable
@@ -11135,6 +11257,7 @@ def resume_paused_indexing_jobs_on_startup():
             logger.warning("Failed to queue paused coordinator task %s", task_id, exc_info=True)
 
 
+remove_old_ocr_pages()
 resume_paused_indexing_jobs_on_startup()
 recover_remote_worker_jobs_on_startup()
 
