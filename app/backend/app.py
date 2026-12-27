@@ -7718,6 +7718,10 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                     )
                     # Of the file as it is in the cloud, also if an OCR copy was indexed.
                     index_document[CLOUD_FILE_CHECKSUM_FIELD] = calculate_file_md5(file_path)
+                    # Others see this only after the next checkpoint.
+                    prepared = index_document_for_schema(ix, index_document)
+                    ensure_writer().update_document(**prepared)
+                    index_document["years"] = prepared["years"]
 
                 standalone_duplicate = None
                 if config["cloud"].get("delete_standalone_duplicates"):
@@ -7740,9 +7744,6 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                     delete_index_document(ix, ensure_writer(), existing_metadata.get("id"))
                     metadata_documents.pop(existing_metadata.get("id"), None)
 
-                prepared = index_document_for_schema(ix, index_document)
-                ensure_writer().update_document(**prepared)
-                index_document["years"] = prepared["years"]
                 metadata_documents[document_id] = build_document_metadata_entry(
                     index_name,
                     index_document,
