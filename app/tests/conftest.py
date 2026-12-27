@@ -1,4 +1,5 @@
 import importlib
+import logging
 import sys
 from pathlib import Path
 
@@ -76,6 +77,8 @@ def backend_module(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "send_alert_email", lambda *args, **kwargs: None)
     yield module
     sys.modules.pop("app", None)
+    # Each import adds a filter to this logger, and the filter keeps the whole module in memory.
+    logging.getLogger("werkzeug").filters.clear()
 
 
 @pytest.fixture
