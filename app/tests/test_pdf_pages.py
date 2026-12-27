@@ -1,4 +1,5 @@
 """Every page of a PDF keeps its own content, and the numbers on it can be found."""
+import convert_folder
 import pytest
 from indexing import build_index_document, extract_page_text, index_document_for_schema
 from pypdf import PdfReader
@@ -29,6 +30,34 @@ def test_compressing_and_merging_keep_every_page(backend_module, tmp_path):
         write_text_pdf(part, f"Teil {number}")
     backend_module.merge_pdf_files([str(part) for part in parts], str(tmp_path / "merged.pdf"))
     assert page_texts(tmp_path / "merged.pdf") == [f"Teil {number}" for number in range(MANY)]
+
+
+def test_ocr_keeps_every_page_and_writes_the_result_once(monkeypatch, tmp_path):
+    pdf = canvas.Canvas(str(tmp_path / "input.pdf"))
+    for number in range(MANY):
+        pdf.drawString(72, 720, f"Scan {number}")
+        pdf.showPage()
+    pdf.save()
+
+    def recognize(number, extension, lang):
+        if number == 7:
+            raise RuntimeError("Tesseract failed")
+        write_text_pdf(tmp_path / "page.pdf", f"Erkannt {number}")
+        return (tmp_path / "page.pdf").read_bytes()
+
+    writes = []
+    write = convert_folder.PdfWriter.write
+    monkeypatch.setattr(convert_folder.PdfWriter, "write", lambda self, file: writes.append(write(self, file)))
+    monkeypatch.setattr(convert_folder, "get_pdf_page_count", lambda path: MANY)
+    monkeypatch.setattr(convert_folder, "wait_for_resources", lambda: None)
+    monkeypatch.setattr(convert_folder, "convert_from_path", lambda path, first_page, **options: [first_page - 1])
+    monkeypatch.setattr(convert_folder, "correct_image_orientation", lambda image: image)
+    monkeypatch.setattr(convert_folder, "image_to_pdf_or_hocr", recognize)
+    convert_folder.convert_pdf_to_searchable(str(tmp_path / "input.pdf"), str(tmp_path / "output.pdf"))
+
+    assert page_texts(tmp_path / "output.pdf") == [
+        f"Scan {number}" if number == 7 else f"Erkannt {number}" for number in range(MANY)]
+    assert len(writes) == 1
 
 
 def shown(*parts, gap=0):
