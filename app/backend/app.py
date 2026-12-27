@@ -7678,20 +7678,21 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                     for item in cloud_files[position - 1:]
                 ]
                 start_cloud_indexing_coordinator(relative_path, remaining_files)
-                index_source_path, cleanup_paths = prepare_cloud_pdf_for_indexing(
-                    file_path, task_id=task_id, index_name=index_name)
                 document_id = make_cloud_document_id(index_name, relative_path)
-                index_document = build_index_document(
-                    index_source_path,
-                    title,
-                    indexed_path=file_path,
-                    document_id=document_id,
-                    allow_metadata_only=True,
-                    byte_identity=FILE_HASH_FIELD in ix.schema,
-                    file_hash=file_hash,
-                )
-                # Of the file as it is in the cloud, also if an OCR copy was indexed.
-                index_document[CLOUD_FILE_CHECKSUM_FIELD] = calculate_file_md5(file_path)
+                with task_queue.at_rest(index_name, saved=False):
+                    index_source_path, cleanup_paths = prepare_cloud_pdf_for_indexing(
+                        file_path, task_id=task_id, index_name=index_name)
+                    index_document = build_index_document(
+                        index_source_path,
+                        title,
+                        indexed_path=file_path,
+                        document_id=document_id,
+                        allow_metadata_only=True,
+                        byte_identity=FILE_HASH_FIELD in ix.schema,
+                        file_hash=file_hash,
+                    )
+                    # Of the file as it is in the cloud, also if an OCR copy was indexed.
+                    index_document[CLOUD_FILE_CHECKSUM_FIELD] = calculate_file_md5(file_path)
 
                 standalone_duplicate = None
                 if config["cloud"].get("delete_standalone_duplicates"):
@@ -8120,7 +8121,8 @@ def process_single_file(file_path, index_name, ix=None, writer=None, coordinator
     # Different indexes can process documents with the same name concurrently.
     # Keep all intermediate output private to this invocation.
     filename = os.path.basename(file_path)
-    with tempfile.TemporaryDirectory(dir=TMP_FOLDER, prefix=".pdf-work-") as work_dir:
+    with tempfile.TemporaryDirectory(dir=TMP_FOLDER, prefix=".pdf-work-") as work_dir, \
+            task_queue.at_rest(index_name, saved=False):
         if not is_pdf_searchable(file_path):
             stem, extension = os.path.splitext(filename)
             filename = f"{stem}_ocr{extension or '.pdf'}"

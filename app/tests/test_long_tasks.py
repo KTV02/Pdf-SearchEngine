@@ -311,6 +311,57 @@ def test_only_the_task_of_an_index_can_say_that_it_is_at_rest(tasks):
     assert copied.wait(10)
 
 
+def test_an_index_can_be_read_while_its_task_is_at_rest(tasks):
+    events, resting, busy = [], threading.Event(), threading.Event()
+
+    def long_task():
+        with tasks.at_rest("index", saved=False):
+            resting.set()
+            wait_until(lambda: events)
+        events.append("task goes on")
+        busy.wait(10)
+
+    tasks.enqueue("index", long_task)
+    assert resting.wait(10)
+    reader, second = tasks.reading_lock("index"), tasks.reading_lock("index")
+    assert reader.acquire() and second.acquire()
+    second.release()
+    events.append("read")
+    time.sleep(0.1)
+    # The task waits for the read, and it lets nobody else in.
+    assert events == ["read"]
+    assert not second.acquire()
+    reader.release()
+    wait_until(lambda: len(events) == 2)
+    assert not second.acquire()
+    busy.set()
+
+    # Without a task it is the lock of the index.
+    wait_until(second.acquire)
+    assert tasks.get_lock("index").locked()
+    second.release()
+    assert not tasks.get_lock("index").locked()
+
+
+def test_backup_does_not_copy_unsaved_work(tasks):
+    stop, copied = threading.Event(), threading.Event()
+
+    def long_task():
+        with tasks.at_rest("index", saved=False):
+            stop.wait(10)
+
+    def backup():
+        with tasks.all_at_rest(["index"]):
+            copied.set()
+
+    tasks.enqueue("index", long_task)
+    wait_until(lambda: tasks.get_lock("index").locked())
+    in_background(backup)
+    assert not copied.wait(0.2)
+    stop.set()
+    assert copied.wait(10)
+
+
 def test_a_task_that_cannot_stop_does_not_hold_up_the_others(tasks, monkeypatch):
     monkeypatch.setattr(task_queue, "BACKUP_ASK_SECONDS", 0.2)
     monkeypatch.setattr(task_queue, "BACKUP_ASK_INTERVAL_SECONDS", 1)
@@ -413,6 +464,43 @@ def test_backup_does_not_wait_for_a_whole_cloud_sync(scans, backup, monkeypatch,
         assert indexed_in(module, snapshot) == (saved, saved)
     assert scans.ocr.pages == ALL_PAGES
     assert scans.titles("erkannt") == ["a.pdf", "b.pdf", "c.pdf"]
+
+
+def test_index_can_be_read_while_a_cloud_sync_recognizes_text(scans, monkeypatch):
+    module = scans.module
+    reads, saving = [], []
+
+    def try_to_read():
+        lock = module.task_queue.reading_lock("test_index")
+        if not lock.acquire():
+            return False
+        lock.release()
+        return True
+
+    def save(*args, **options):
+        saving.append(try_to_read())
+        return save_metadata(*args, **options)
+
+    save_metadata = module.save_document_metadata
+    monkeypatch.setattr(module, "save_document_metadata", save)
+    scans.ocr.before_page = lambda text: reads.append(try_to_read())
+    scans.task_id = "sync"
+    module.task_queue.enqueue("test_index", module.run_cloud_sync_task, "test_index", "sync", "test")
+    wait_until(lambda: (module.task_status.get("sync") or {}).get("status") == "done")
+    assert reads == [True] * len(ALL_PAGES)
+    assert saving and not any(saving)
+
+
+def test_index_can_be_read_while_an_upload_is_recognized(backend_module, ocr, monkeypatch, tmp_path):
+    create_test_index(backend_module, 3)
+    write_pages(tmp_path / "upload.pdf", ["u1", "u2"])
+    monkeypatch.setattr(backend_module, "is_pdf_searchable", lambda path: False)
+    lock, reads = backend_module.task_queue.reading_lock("test_index"), []
+    ocr.before_page = lambda text: reads.append(lock.acquire()) or lock.release()
+    backend_module.task_queue.enqueue(
+        "test_index", backend_module.process_single_file, str(tmp_path / "upload.pdf"), "test_index")
+    wait_until(lambda: not (tmp_path / "upload.pdf").exists())
+    assert reads == [True, True]
 
 
 def test_waiting_backup_does_not_hold_up_a_deploy(backup, monkeypatch):
