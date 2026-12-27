@@ -14,6 +14,30 @@ BACKUP_ASK_INTERVAL_SECONDS = 40 * 60
 BACKUP_POLL_SECONDS = 1
 
 
+class ReadingLock:
+    """
+    The lock of an index for a short read. It never waits. It is also free while a task
+    has the index but is at rest. The task then goes on after the read.
+    """
+
+    def __init__(self, manager, index_name):
+        self._manager, self._index_name = manager, index_name
+        self._lock = manager.get_lock(index_name)
+        self._beside_a_task = False
+
+    def acquire(self, blocking=False):
+        if blocking:
+            raise ValueError("A reading lock never waits")
+        self._beside_a_task = self._manager._start_reading(self._index_name)
+        return self._beside_a_task or self._lock.acquire(blocking=False)
+
+    def release(self):
+        if self._beside_a_task:
+            self._manager._end_reading(self._index_name)
+        else:
+            self._lock.release()
+
+
 class TaskQueueManager:
     def __init__(self):
         self.queues = {}  # index_name -> Queue
@@ -22,6 +46,8 @@ class TaskQueueManager:
         self.manager_lock = threading.Lock()
         self._changed = threading.Condition()  # guards the fields below
         self._resting = collections.Counter()  # index_name -> open `at_rest` blocks
+        self._saved = collections.Counter()  # index_name -> those of them without unsaved work
+        self._readers = collections.Counter()  # index_name -> reads beside a resting task
         self._backup_asks = False
         self._backup_runs = False
 
@@ -57,28 +83,49 @@ class TaskQueueManager:
             finally:
                 q.task_done()
 
-    # A task can hold the lock of its index for days, for example a large cloud sync. A
-    # backup need not wait that long: the task says when the files of its index fit
-    # together, and the backup copies them then as if it had the lock.
+    # A task can hold the lock of its index for days, for example a large cloud sync.
+    # Backups and short reads need not wait that long: the task says when the files of
+    # the index fit together, and they use these files then as if they had the lock.
 
     @contextlib.contextmanager
-    def at_rest(self, index_name):
+    def at_rest(self, index_name, saved=True):
         """
-        For a task of this index: in this block it changes no file of the index, and
-        they fit together. If a backup starts meanwhile, the block ends after it.
+        For a task of this index: in this block it changes nothing in the folder of the
+        index, so others can read it. If all its work is saved, a backup is possible, too.
+        The block ends after the reads and the backup that started meanwhile.
         """
         if threading.current_thread() is not self.threads.get(index_name):
             yield  # Not a task of this index, so it cannot speak for its files.
             return
+        states = [self._resting, self._saved] if saved else [self._resting]
         with self._changed:
-            self._resting[index_name] += 1
+            for state in states:
+                state[index_name] += 1
             self._changed.notify_all()
         try:
             yield
         finally:
             with self._changed:
-                self._changed.wait_for(lambda: not self._backup_runs)
-                self._resting[index_name] -= 1
+                for state in states:
+                    state[index_name] -= 1
+                self._changed.wait_for(
+                    lambda: not self._readers[index_name] and not (saved and self._backup_runs))
+
+    def reading_lock(self, index_name):
+        """For a short read during which the index must not change."""
+        return ReadingLock(self, index_name)
+
+    def _start_reading(self, index_name):
+        with self._changed:
+            if not self._resting[index_name]:
+                return False
+            self._readers[index_name] += 1
+            return True
+
+    def _end_reading(self, index_name):
+        with self._changed:
+            self._readers[index_name] -= 1
+            self._changed.notify_all()
 
     def backup_asks(self):
         """Whether a long task should save its work and call `let_backup_run`."""
@@ -102,7 +149,7 @@ class TaskQueueManager:
             try:
                 while True:
                     held = [lock for lock in locks.values() if lock.acquire(blocking=False)]
-                    if all(lock in held or self._resting[name] for name, lock in locks.items()):
+                    if all(lock in held or self._saved[name] for name, lock in locks.items()):
                         break
                     # The other indexes stay usable while one is busy.
                     for lock in held:
