@@ -466,9 +466,9 @@ def test_backup_does_not_wait_for_a_whole_cloud_sync(scans, backup, monkeypatch,
     assert scans.titles("erkannt") == ["a.pdf", "b.pdf", "c.pdf"]
 
 
-def test_index_can_be_read_while_a_cloud_sync_recognizes_text(scans, monkeypatch):
+def test_index_can_be_read_until_a_cloud_sync_saves_its_work(scans, monkeypatch):
     module = scans.module
-    reads, saving = [], []
+    reads, adding, saving = [], [], []
 
     def try_to_read():
         lock = module.task_queue.reading_lock("test_index")
@@ -481,13 +481,19 @@ def test_index_can_be_read_while_a_cloud_sync_recognizes_text(scans, monkeypatch
         saving.append(try_to_read())
         return save_metadata(*args, **options)
 
-    save_metadata = module.save_document_metadata
+    def add(*args):
+        adding.append(try_to_read())
+        return prepare_document(*args)
+
+    save_metadata, prepare_document = module.save_document_metadata, module.index_document_for_schema
     monkeypatch.setattr(module, "save_document_metadata", save)
+    monkeypatch.setattr(module, "index_document_for_schema", add)
     scans.ocr.before_page = lambda text: reads.append(try_to_read())
     scans.task_id = "sync"
     module.task_queue.enqueue("test_index", module.run_cloud_sync_task, "test_index", "sync", "test")
     wait_until(lambda: (module.task_status.get("sync") or {}).get("status") == "done")
     assert reads == [True] * len(ALL_PAGES)
+    assert adding == [True] * len(scans.texts)
     assert saving and not any(saving)
 
 
