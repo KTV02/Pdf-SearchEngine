@@ -1684,12 +1684,12 @@ def test_ocr_passes_german_and_english_to_tesseract(monkeypatch, tmp_path):
     write_blank_pdf(page_pdf)
     calls = []
 
-    def fake_ocr(image, extension, lang):
+    def fake_ocr(image, lang, **options):
         calls.append(lang)
         return page_pdf.read_bytes()
 
     monkeypatch.setattr(convert_folder, "get_pdf_page_count", lambda path: 1)
-    monkeypatch.setattr(convert_folder, "wait_for_resources", lambda: None)
+    monkeypatch.setattr(convert_folder, "wait_for_resources", lambda should_pause: None)
     monkeypatch.setattr(convert_folder, "convert_from_path", lambda *args, **kwargs: [Image.new("RGB", (10, 10))])
     monkeypatch.setattr(convert_folder, "correct_image_orientation", lambda image: image)
     monkeypatch.setattr(convert_folder, "image_to_pdf_or_hocr", fake_ocr)
@@ -4401,7 +4401,7 @@ def test_cloud_ocr_pause_commits_and_retries_only_current_file(mirrored_index, m
     attempts = []
     pauses = []
 
-    def convert(source, output, should_pause):
+    def convert(source, output, should_pause, **options):
         attempts.append(Path(source).name)
         if len(attempts) == 2:
             Path(output).write_bytes(b"partial")
@@ -4431,11 +4431,11 @@ def test_cloud_checkpoint_survives_restart(mirrored_index, monkeypatch, trigger)
     prepare = module.prepare_cloud_pdf_for_indexing
     attempts = []
 
-    def interrupt(path, task_id):
+    def interrupt(path, **options):
         attempts.append(Path(path).name)
         if len(attempts) == 2:
             raise SystemExit
-        return prepare(path, task_id)
+        return prepare(path, **options)
 
     if trigger == "pause":
         monkeypatch.setattr(module, "should_pause_indexing_batch",

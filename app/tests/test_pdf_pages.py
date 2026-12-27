@@ -39,7 +39,7 @@ def test_ocr_keeps_every_page_and_writes_the_result_once(monkeypatch, tmp_path):
         pdf.showPage()
     pdf.save()
 
-    def recognize(number, extension, lang):
+    def recognize(number, **options):
         if number == 7:
             raise RuntimeError("Tesseract failed")
         write_text_pdf(tmp_path / "page.pdf", f"Erkannt {number}")
@@ -49,7 +49,7 @@ def test_ocr_keeps_every_page_and_writes_the_result_once(monkeypatch, tmp_path):
     write = convert_folder.PdfWriter.write
     monkeypatch.setattr(convert_folder.PdfWriter, "write", lambda self, file: writes.append(write(self, file)))
     monkeypatch.setattr(convert_folder, "get_pdf_page_count", lambda path: MANY)
-    monkeypatch.setattr(convert_folder, "wait_for_resources", lambda: None)
+    monkeypatch.setattr(convert_folder, "wait_for_resources", lambda should_pause: None)
     monkeypatch.setattr(convert_folder, "convert_from_path", lambda path, first_page, **options: [first_page - 1])
     monkeypatch.setattr(convert_folder, "correct_image_orientation", lambda image: image)
     monkeypatch.setattr(convert_folder, "image_to_pdf_or_hocr", recognize)

@@ -1,3 +1,4 @@
+import tempfile
 import time
 import psutil  # To monitor system resources
 from pypdf import PdfReader, PdfWriter
@@ -33,24 +34,32 @@ OCR_LANGUAGES = "deu+eng"
 
 # Define thresholds for resource usage (adjust as needed for your Pi)
 CPU_THRESHOLD = 75  # Max CPU usage percentage
+CPU_WAIT_SECONDS = 20  # A busy CPU delays each page by this time at most.
 MEMORY_THRESHOLD = 95  # Max memory usage percentage
+MEMORY_WAIT_SECONDS = 1800  # The OCR gives up if there is too little memory for this long.
+OCR_NICE = 10  # The OCR leaves the CPU to other programs first.
 
-def wait_for_resources():
+def wait_for_resources(should_pause=None):
     """
-    Wait until system resources are below thresholds.
+    Let other programs go first before the OCR of a page. A busy CPU only makes the
+    OCR slower, so it does not stop it. Too little memory could stop the whole computer.
     """
-    retry_counter=0
-    while retry_counter<20:
+    started = time.monotonic()
+    while True:
         cpu_usage = psutil.cpu_percent(interval=1)
         memory_usage = psutil.virtual_memory().percent
+        waited = time.monotonic() - started
 
-        if cpu_usage < CPU_THRESHOLD and memory_usage < MEMORY_THRESHOLD:
-            return
+        if memory_usage < MEMORY_THRESHOLD:
+            if cpu_usage < CPU_THRESHOLD or waited >= CPU_WAIT_SECONDS:
+                return
+        elif waited >= MEMORY_WAIT_SECONDS:
+            logger.error("Aborted because of ressource constraints")
+            raise Exception("System has too little free memory for OCR")
         logger.info(f"High resource usage detected: CPU {cpu_usage}%, Memory {memory_usage}%. Waiting...")
+        if should_pause:
+            should_pause()
         time.sleep(5)  # Wait before rechecking
-        retry_counter+=1
-    logger.error("Aborted because of ressource constraints")
-    raise Exception("System has performance issues")
 
 def correct_image_orientation(image):
     """
@@ -97,19 +106,76 @@ def get_pdf_page_count(pdf_path):
         raise
 
 
-def convert_pdf_to_searchable(input_pdf_path, output_pdf_path, should_pause=None):
+def recognize_page(input_pdf_path, page_number, text_only=False):
+    """
+    OCR one page. Returns it as a PDF, or None if the page gives no image.
+    With `text_only` the PDF has the invisible text layer, but not the image.
+    """
+    page = {"first_page": page_number, "last_page": page_number, "poppler_path": poppler_path}
+    try:
+        images = convert_from_path(input_pdf_path, dpi=200, **page)
+    except Exception as e:
+        logger.warning("Default DPI failed for page {}: {}".format(page_number, e))
+        logger.info(f"Retrying with lower DPI for page {page_number}...")
+        images = convert_from_path(input_pdf_path, dpi=100, **page)
+
+    if not images:
+        return None
+    if len(images) > 1:
+        logger.error("multiple images found")
+    return image_to_pdf_or_hocr(
+        correct_image_orientation(images[0]), extension="pdf", lang=OCR_LANGUAGES, nice=OCR_NICE,
+        config="-c textonly_pdf=1" if text_only else "",
+    )
+
+
+def read_finished_page(path):
+    """A page from an earlier run that did not finish the document, or None."""
+    try:
+        with open(path, "rb") as source:
+            return PdfReader(BytesIO(source.read())).pages[0]
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        logger.warning(f"The saved page {path} is not readable, so it is recognized again: {e}")
+        return None
+
+
+def save_finished_page(path, pdf_bytes):
+    """This only saves work later, so the OCR goes on if it is not possible."""
+    temp_path = None
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        handle, temp_path = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".part")
+        with os.fdopen(handle, "wb") as output:
+            output.write(pdf_bytes)
+        os.replace(temp_path, path)
+    except OSError as e:
+        logger.warning(f"The finished page {path} could not be saved: {e}")
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+def convert_pdf_to_searchable(input_pdf_path, output_pdf_path, should_pause=None, pages_dir=None, text_only=False):
     """
     Apply OCR to a PDF step-by-step to ensure stability and low resource usage,
     with added orientation correction.
+
+    `pages_dir` keeps each finished page. If the OCR is interrupted, the next call with
+    the same folder continues there. The caller deletes it when the document is done.
+    With `text_only` the result has the recognized text, but not the images of the pages.
     """
     logger.info(f"Starting OCR for: {input_pdf_path}")
+    source = None
 
     try:
 
         # Read the input PDF to get the total number of pages
         pdfinfopages=get_pdf_page_count(input_pdf_path)
         logger.info(f"According to pdfinfo this has '{pdfinfopages}' pages")
-        reader = PdfReader(input_pdf_path)
+        # With the path, pypdf would keep the whole file in memory until the OCR is done.
+        source = open(input_pdf_path, "rb")
+        reader = PdfReader(source)
 
         # Handle encrypted PDFs
         if reader.is_encrypted:
@@ -126,51 +192,27 @@ def convert_pdf_to_searchable(input_pdf_path, output_pdf_path, should_pause=None
 
         # Process the PDF page-by-page
         for page_number in range(1, num_pages + 1):
+            page_path = os.path.join(pages_dir, f"{page_number}.pdf") if pages_dir else None
+            finished_page = read_finished_page(page_path) if page_path else None
+            if finished_page is not None:
+                writer.add_page(finished_page)
+                continue
             if should_pause:
                 should_pause()
             logger.info(f"Processing page {page_number} of {num_pages} for {input_pdf_path}")
 
             # Wait for resources to be available
-            wait_for_resources()
+            wait_for_resources(should_pause)
 
             try:
-                # Convert a single page to an image
-                try:
-                    print("Page Number: {}".format(page_number))
-                    images = convert_from_path(
-                        input_pdf_path,
-                        first_page=page_number,
-                        last_page=page_number,
-                        dpi=200,
-                        poppler_path=poppler_path
-                    )
-                except Exception as e:
-                    logger.warning("Default DPI failed for page {}: {}".format(page_number, e))
-                    logger.info(f"Retrying with lower DPI for page {page_number}...")
-                    images = convert_from_path(
-                        input_pdf_path,
-                        first_page=page_number,
-                        last_page=page_number,
-                        dpi=100,
-                        poppler_path=poppler_path
-                    )
-
-                if not images or len(images) == 0:
+                pdf_bytes = recognize_page(input_pdf_path, page_number, text_only)
+                if pdf_bytes is None:
                     logger.warning(f"No images returned for page {page_number}. Skipping...")
                     writer.add_page(reader.pages[page_number-1])
                     continue
-
-                image = images[0]  # There should be only one image for this page
-                if len(images)>1:
-                    logger.error("multiple images found")
-                # Correct the orientation of the image
-                corrected_image = correct_image_orientation(image)
-
-                # Perform OCR on the corrected image
-                pdf_bytes = image_to_pdf_or_hocr(corrected_image, extension='pdf', lang=OCR_LANGUAGES)
-                page_stream = BytesIO(pdf_bytes)
-                ocr_page = PdfReader(page_stream)
-                writer.add_page(ocr_page.pages[0])
+                writer.add_page(PdfReader(BytesIO(pdf_bytes)).pages[0])
+                if page_path:
+                    save_finished_page(page_path, pdf_bytes)
                 logger.info(f"OCR completed for page {page_number}.")
             except Exception as page_error:
                 if getattr(page_error, "coordinator_pause_requested", False):
@@ -193,6 +235,9 @@ def convert_pdf_to_searchable(input_pdf_path, output_pdf_path, should_pause=None
             raise
         logger.error(f"Error in convert_pdf_to_searchable for {input_pdf_path}: {e}", exc_info=True)
         raise
+    finally:
+        if source:
+            source.close()
 
 
 
