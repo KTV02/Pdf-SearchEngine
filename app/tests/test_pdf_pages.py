@@ -1,8 +1,10 @@
 """Every page of a PDF keeps its own content, and the numbers on it can be found."""
 import convert_folder
+import pypdf
 import pytest
 from indexing import build_index_document, extract_page_text, index_document_for_schema
 from pypdf import PdfReader
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 from reportlab.pdfgen import canvas
 from test_backend_units import create_test_index, search_ids, write_text_pdf
 from test_search_v2 import one_page_pdf
@@ -114,3 +116,32 @@ def test_long_numbers_are_found_in_every_index_format(backend_module, tmp_path, 
     for name, (_, number) in numbers.items():
         assert search_ids(backend_module, number) == [name]
         assert search_ids(backend_module, f'"{number}"') == [name]
+
+
+def recognized_page(text, table):
+    """A page with a font like the one of Tesseract: two bytes for each character, and a table for them."""
+    page = pypdf.PdfWriter().add_blank_page(595, 842)
+    content, characters = DecodedStreamObject(), DecodedStreamObject()
+    content.set_data(b"BT 3 Tr /f-0-0 12 Tf 72 700 Td <%s> Tj ET" % text.encode("utf-16-be").hex().encode())
+    characters.set_data(b"begincmap 1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+                        b"1 beginbfrange\n%s\nendbfrange\nendcmap" % table)
+    font = DictionaryObject({NameObject(f"/{key}"): NameObject(f"/{value}") for key, value in {
+        "Type": "Font", "Subtype": "Type0", "BaseFont": "GlyphLessFont", "Encoding": "Identity-H"}.items()})
+    font[NameObject("/ToUnicode")] = characters
+    names = DictionaryObject({NameObject("/f-0-0"): font, NameObject("/f-0-1"): font})
+    page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): names})
+    page[NameObject("/Contents")] = content
+    return page
+
+
+def test_table_that_changes_nothing_is_not_read(monkeypatch):
+    page = recognized_page("Übertrag 47,11 €", b"<0000> <FFFF> <0000>")
+    before = page.extract_text()
+    monkeypatch.setattr(pypdf._cmap, "parse_bfrange", lambda *args: pytest.fail("pypdf reads the table"))
+    assert extract_page_text(page) == before == "Übertrag 47,11 €"
+    # Viewers need the table to find and copy text if the page is saved.
+    assert b"<FFFF> <0000>" in page["/Resources"]["/Font"]["/f-0-0"]["/ToUnicode"].get_data()
+
+
+def test_table_that_changes_characters_is_used():
+    assert extract_page_text(recognized_page("HAL 8", b"<0000> <FFFE> <0001>")) == "IBM!9"

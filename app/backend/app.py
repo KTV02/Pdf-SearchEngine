@@ -8724,7 +8724,7 @@ def is_pdf_searchable(pdf_path):
 
             # Check if text can be extracted from any page
             for page in reader.pages:
-                if page.extract_text():
+                if extract_page_text(page):
                     return True  # PDF is searchable
     except Exception as e:
         logger.error(f"Error checking PDF readability: {e}")
