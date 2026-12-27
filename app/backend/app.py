@@ -3140,6 +3140,8 @@ def provider_documents_root(index_name, cloud, connection):
 
 
 PROVIDER_SYNC_MANIFEST_SAVE_SECONDS = 60
+CLOUD_INDEX_CHECKPOINT_SECONDS = 60
+CLOUD_INDEX_CHECKPOINT_DOCUMENTS = 25
 MAX_CONSECUTIVE_CLOUD_DOWNLOAD_FAILURES = 3
 
 
@@ -4834,6 +4836,7 @@ def pause_indexing_batch(
     remaining_files,
     durations=None,
     pause_state=None,
+    before_pause=None,
 ):
     should_pause, status, estimated_seconds = should_pause_indexing_batch(
         remaining_files,
@@ -4845,6 +4848,8 @@ def pause_indexing_batch(
 
     result_updates = build_coordinator_result(status, remaining_files, estimated_seconds)
     if should_pause:
+        if before_pause:
+            before_pause()
         state = dict(pause_state or {})
         state.setdefault("job_type", job_type)
         state.update({
@@ -7282,6 +7287,12 @@ def prepare_cloud_pdf_for_indexing(file_path, task_id=None):
     try:
         convert_pdf_to_searchable(file_path, ocr_output_path, should_pause=should_pause)
     except Exception as e:
+        try:
+            os.remove(ocr_output_path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning("Failed to remove interrupted cloud OCR output", exc_info=True)
         if is_missing_pdf_pages_error(e):
             logger.warning(
                 "Skipping cloud OCR for PDF without a readable page tree: %s: %s",
@@ -7479,6 +7490,40 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
     writer = None
     cloud_index_coordinator_started = False
 
+    downloaded = set((provider_sync_result or {}).get("downloaded_files") or [])
+    completed_downloads = []
+    last_checkpoint = time.monotonic()
+    indexed_since_checkpoint = 0
+
+    def checkpoint():
+        nonlocal writer, metadata_changed, indexed_since_checkpoint, last_checkpoint
+        # A restart must never see a provider entry as finished before it is searchable.
+        if writer is not None:
+            writer.commit()
+            writer = None
+            metadata_changed = True
+        if metadata_changed:
+            save_document_metadata(index_name, metadata_payload)
+            metadata_changed = False
+        if completed_downloads:
+            finish_provider_index_update(
+                {**provider_sync_result, "downloaded_files": completed_downloads}, failed_files,
+            )
+            completed_downloads.clear()
+        indexed_since_checkpoint = 0
+        last_checkpoint = time.monotonic()
+
+    def cloud_pause_state(remaining_files):
+        return {
+            "job_type": CLOUD_INDEX_JOB_TYPE,
+            "phase": "remaining_documents",
+            "index_name": index_name,
+            "reason": reason,
+            "remaining_files": remaining_files,
+            # A rebuild or verification saves its own state.
+            "keep_until_finished": manage_coordinator,
+        }
+
     def ensure_writer():
         nonlocal writer
         if writer is None:
@@ -7544,7 +7589,13 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
             metadata_documents.pop(metadata.get("id"), None)
             removed_files.append(metadata.get("virtual_path") or metadata.get("title"))
 
-        for position, cloud_file in enumerate(cloud_files):
+        if missing_cloud_documents:
+            checkpoint()
+
+        position = 0
+        while position < len(cloud_files):
+            cloud_file = cloud_files[position]
+            position += 1
             started_at = time.monotonic()
             relative_path = cloud_file["relative_path"]
             file_path = cloud_file["path"]
@@ -7568,6 +7619,8 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                     and existing_metadata.get("file_hash") == file_hash
                     and existing_metadata.get("size") == stat_payload["size"]
                 ):
+                    if relative_path in downloaded:
+                        completed_downloads.append(relative_path)
                     if update_metadata_file_stat(existing_metadata, stat_payload):
                         metadata_changed = True
                     unchanged_files.append(build_cloud_virtual_path(index_name, relative_path, config))
@@ -7575,7 +7628,7 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
 
                 remaining_files = [
                     item["path"]
-                    for item in cloud_files[position:]
+                    for item in cloud_files[position - 1:]
                 ]
                 start_cloud_indexing_coordinator(relative_path, remaining_files)
                 index_source_path, cleanup_paths = prepare_cloud_pdf_for_indexing(file_path, task_id=task_id)
@@ -7626,14 +7679,27 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                     file_hash=file_hash,
                     file_info_path=file_path,
                 )
-                metadata_changed = True
+                indexed_since_checkpoint += 1
+                if relative_path in downloaded:
+                    completed_downloads.append(relative_path)
 
                 if existing_metadata:
                     updated_files.append(build_cloud_virtual_path(index_name, relative_path, config))
                 else:
                     added_files.append(build_cloud_virtual_path(index_name, relative_path, config))
-            except CoordinatorPauseRequested:
-                raise
+            except CoordinatorPauseRequested as pause:
+                checkpoint()
+                started_at = None  # Exclude the wait from processing time estimates.
+                position -= 1  # Retry the interrupted PDF after the coordinator grants a new lease.
+                estimate = estimate_remaining_indexing_seconds(len(remaining_files), durations)
+                release_current_job_and_wait_for_resume(
+                    index_name, task_id, CLOUD_INDEX_JOB_TYPE, pause.status, remaining_files, estimate,
+                    cloud_pause_state(remaining_files),
+                    build_coordinator_result(pause.status, remaining_files, estimate),
+                    "Cloud OCR paused by the coordinator.",
+                    "Coordinator cleared. Retrying the interrupted cloud document...",
+                )
+                continue
             except Exception as e:
                 logger.error("Failed to sync cloud file %s: %s", file_path, e, exc_info=True)
                 failed_files.append(relative_path)
@@ -7645,11 +7711,16 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                             os.remove(cleanup_path)
                         except OSError:
                             logger.warning("Failed to remove cloud sync temporary file %s", cleanup_path, exc_info=True)
-                durations.append(time.monotonic() - started_at)
+                if started_at is not None:
+                    durations.append(time.monotonic() - started_at)
+
+            if (indexed_since_checkpoint >= CLOUD_INDEX_CHECKPOINT_DOCUMENTS
+                    or time.monotonic() - last_checkpoint >= CLOUD_INDEX_CHECKPOINT_SECONDS):
+                checkpoint()
 
             remaining_files = [
                 item["path"]
-                for item in cloud_files[position + 1:]
+                for item in cloud_files[position:]
             ]
             if cloud_index_coordinator_started or not manage_coordinator:
                 pause_indexing_batch(
@@ -7658,23 +7729,11 @@ def sync_cloud_documents(index_name, task_id, reason="scheduled", manage_coordin
                     CLOUD_INDEX_JOB_TYPE,
                     remaining_files,
                     durations=durations,
-                    pause_state={
-                        "job_type": CLOUD_INDEX_JOB_TYPE,
-                        "phase": "remaining_documents",
-                        "index_name": index_name,
-                        "reason": reason,
-                        "remaining_files": remaining_files,
-                        # A rebuild or verification saves its own state.
-                        "keep_until_finished": manage_coordinator,
-                    },
+                    before_pause=checkpoint,
+                    pause_state=cloud_pause_state(remaining_files),
                 )
 
-        if writer:
-            writer.commit()
-            writer = None
-        if metadata_changed or added_files or updated_files or removed_files or deduplicated_files:
-            save_document_metadata(index_name, metadata_payload)
-        finish_provider_index_update(provider_sync_result, failed_files)
+        checkpoint()
     except Exception:
         if writer:
             try:

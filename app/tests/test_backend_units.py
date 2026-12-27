@@ -4393,3 +4393,66 @@ def test_failed_cloud_sync_does_not_overwrite_damaged_settings(backend_module, d
     backend_module.run_cloud_sync_task("test_index", "sync", "test")
     assert backend_module.task_status["sync"]["status"] == "failed"
     assert path.read_text() == damage
+
+
+def test_cloud_ocr_pause_commits_and_retries_only_current_file(mirrored_index, monkeypatch):
+    module = mirrored_index.module
+    mirrored_index.texts = {f"{name}.pdf": f"gemeinsam {name}" for name in "abc"}
+    attempts = []
+    pauses = []
+
+    def convert(source, output, should_pause):
+        attempts.append(Path(source).name)
+        if len(attempts) == 2:
+            Path(output).write_bytes(b"partial")
+            raise module.CoordinatorPauseRequested({"cancel_requested": True})
+        Path(output).write_bytes(Path(source).read_bytes())
+
+    def wait(index, task, job, **kwargs):
+        if kwargs["blocked_status"] == "paused":
+            state = kwargs["pause_state"]
+            pauses.append(([Path(path).name for path in state["remaining_files"]],
+                           mirrored_index.titles("gemeinsam"),
+                           list((Path(module.TMP_FOLDER) / "cloud-sync").iterdir())))
+
+    monkeypatch.setattr(module, "is_pdf_searchable", lambda path: False)
+    monkeypatch.setattr(module, "convert_pdf_to_searchable", convert)
+    monkeypatch.setattr(module, "await_coordinator_open", wait)
+    assert mirrored_index.sync("pause")["status"] == "done"
+    assert pauses == [(["b.pdf", "c.pdf"], ["a.pdf"], [])]
+    assert attempts == ["a.pdf", "b.pdf", "b.pdf", "c.pdf"]
+    assert mirrored_index.titles("gemeinsam") == ["a.pdf", "b.pdf", "c.pdf"]
+
+
+@pytest.mark.parametrize("trigger", ["batch", "time", "pause"])
+def test_cloud_checkpoint_survives_restart(mirrored_index, monkeypatch, trigger):
+    module = mirrored_index.module
+    mirrored_index.texts = {f"{name}.pdf": f"gemeinsam {name}" for name in "abc"}
+    prepare = module.prepare_cloud_pdf_for_indexing
+    attempts = []
+
+    def interrupt(path, task_id):
+        attempts.append(Path(path).name)
+        if len(attempts) == 2:
+            raise SystemExit
+        return prepare(path, task_id)
+
+    if trigger == "pause":
+        monkeypatch.setattr(module, "should_pause_indexing_batch",
+                            lambda *args, **kwargs: (True, {"restricted": True}, 100))
+        monkeypatch.setattr(module, "await_coordinator_open", lambda *args, **kwargs: None)
+    elif trigger == "time":
+        monkeypatch.setattr(module, "CLOUD_INDEX_CHECKPOINT_SECONDS", 0)
+    else:
+        monkeypatch.setattr(module, "CLOUD_INDEX_CHECKPOINT_DOCUMENTS", 1)
+    monkeypatch.setattr(module, "prepare_cloud_pdf_for_indexing", interrupt)
+    with pytest.raises(SystemExit):
+        mirrored_index.sync("first")
+    root = module.load_index_config("test_index")["cloud"]["root_path"]
+    files = module.load_provider_sync_manifest(root)["files"]
+    assert sorted(name for name, entry in files.items() if "index_pending" in entry) == ["b.pdf", "c.pdf"]
+    assert mirrored_index.titles("gemeinsam") == ["a.pdf"]
+    assert mirrored_index.sync("restart")["status"] == "done"
+    assert mirrored_index.downloads == []
+    assert attempts == ["a.pdf", "b.pdf", "b.pdf", "c.pdf"]
+    assert mirrored_index.titles("gemeinsam") == ["a.pdf", "b.pdf", "c.pdf"]
