@@ -122,7 +122,7 @@ def error_text(response):
 
 @functools.lru_cache(maxsize=1)
 def detect_gpus():
-    """Information only: the current pipeline (PyPDF2, Tesseract, Whoosh) uses the CPU."""
+    """Information only: the current pipeline (pypdf, Tesseract, Whoosh) uses the CPU."""
     if shutil.which("nvidia-smi"):
         try:
             output = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=5).stdout

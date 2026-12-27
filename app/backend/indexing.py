@@ -19,7 +19,8 @@ import whoosh.columns
 import whoosh.filedb.structfile
 import whoosh.formats
 import whoosh.index
-from PyPDF2 import PdfReader
+from pypdf import PdfReader
+from pypdf.errors import PdfReadError
 from whoosh.analysis import LowercaseFilter, RegexTokenizer
 from whoosh.fields import ID, KEYWORD, STORED, TEXT, Schema
 
@@ -39,15 +40,25 @@ CLOUD_FILE_CHECKSUM_FIELD = "file_md5"
 
 
 # Content and title use the same positions. Numeric tokens keep dotted dates
-# and decimals together, even with a thousands separator before the cents.
+# and decimals together, even with a thousands separator before the cents. The
+# limit of these groups keeps the time linear: a page can be one long row of
+# them. It is far above every real number, and plain digits have no limit.
 TOKEN_PATTERN = (
-    r"(?<![^\W_])(?:\d{1,3}(?:[,.'’]\d{3})+[.,]\d{2}|"
+    r"(?<![^\W_])(?:\d{1,3}(?:[,.'’]\d{3}){1,40}[.,]\d{2}|"
     r"\d+(?:\.\d+)+(?:,\d{2})?|\d+,\d{2})(?![^\W_])|[^\W_]+"
 )
 RECALL_FIELDS = {"content": "content_recall", "title": "title_recall"}
 PAGE_ENDS_FIELD = "page_ends"
 FILE_HASH_FIELD = "file_sha256"
 TEXT_GROUP_FIELD = "text_group"
+
+
+def text_analyzer(pattern=TOKEN_PATTERN):
+    return RegexTokenizer(pattern) | LowercaseFilter()
+
+
+# An index keeps the analyzer that it was created with. This one had no limit.
+_UNLIMITED_ANALYZER = text_analyzer(TOKEN_PATTERN.replace("{1,40}", "+"))
 
 
 def create_index_schema(version=INDEX_FORMAT_VERSION):
@@ -60,9 +71,8 @@ def create_index_schema(version=INDEX_FORMAT_VERSION):
         CLOUD_FILE_CHECKSUM_FIELD: STORED(),
     }
     if version in (2, 3):
-        analyzer = RegexTokenizer(TOKEN_PATTERN) | LowercaseFilter()
         for field in RECALL_FIELDS:
-            fields[field] = TEXT(stored=True, analyzer=analyzer)
+            fields[field] = TEXT(stored=True, analyzer=text_analyzer())
         for field in RECALL_FIELDS.values():
             fields[field] = KEYWORD()
         fields[PAGE_ENDS_FIELD] = STORED()
@@ -257,13 +267,18 @@ def index_document_for_schema(ix, document):
 def open_index(index_dir):
     """
     Opens an existing index. An index created by an older version gets the stored
-    fields added since then, so documents written to it keep them.
+    fields added since then, so documents written to it keep them, and the
+    current limit for groups of digits.
     """
     ix = whoosh.index.open_dir(index_dir)
-    if CLOUD_FILE_CHECKSUM_FIELD in ix.schema.names():
+    unlimited = [name for name, field in ix.schema.items() if field.analyzer == _UNLIMITED_ANALYZER]
+    if CLOUD_FILE_CHECKSUM_FIELD in ix.schema and not unlimited:
         return ix
     schema = copy.deepcopy(ix.schema)
-    schema.add(CLOUD_FILE_CHECKSUM_FIELD, STORED())
+    if CLOUD_FILE_CHECKSUM_FIELD not in schema:
+        schema.add(CLOUD_FILE_CHECKSUM_FIELD, STORED())
+    for name in unlimited:
+        schema[name].analyzer = text_analyzer()
     return whoosh.index.open_dir(index_dir, schema=schema)
 
 
@@ -410,7 +425,7 @@ PDF_MISSING_PAGES_MESSAGE = (
 
 
 def is_missing_pdf_pages_error(error):
-    return isinstance(error, KeyError) and str(error).strip("'\"") == "/Pages"
+    return isinstance(error, (KeyError, PdfReadError)) and "/Pages" in str(error)
 
 
 def format_pdf_read_error(error):
@@ -426,6 +441,49 @@ def pdf_missing_readable_page_tree(file_path):
         return False
     except Exception as e:
         return is_missing_pdf_pages_error(e)
+
+
+# Gaps in thousandths of the font size. Thin spaces within a number are smaller than
+# the first limit. Spaced-out characters, also in the boxes of a form, stay below the
+# second, unlike the columns of a table. pypdf takes 0.475 times the width of a space,
+# an argument of extract_text, as the smallest gap that is a space.
+_THIN_GAP, _WIDE_GAP = (round(limit / 0.475) for limit in (210, 950))
+_NUMBER_GAP = re.compile(r"\d[.,/'’-]? [.,/'’-]?\d")
+_SPACED_OUT = re.compile(r"(?<!\S)\w \w \w(?!\S)")
+
+
+def extract_page_text(page):
+    """
+    The text of a PDF page. pypdf also returns a space for a small gap, so that nobody
+    would find the number `12 345 678` or `4 7 1 1 0 8`. Where the text could contain
+    such a value, read the page again without these gaps to see what belongs together.
+    """
+    text = page.extract_text() or ""
+    if _NUMBER_GAP.search(text) or _SPACED_OUT.search(text):
+        text = _close_gaps(text, page.extract_text(space_width=_THIN_GAP) or "", in_numbers=True)
+    if _SPACED_OUT.search(text):
+        text = _close_gaps(text, page.extract_text(space_width=_WIDE_GAP) or "", in_numbers=False)
+    return text
+
+
+def _close_gaps(text, wide, in_numbers):
+    """Remove the spaces that split a value in `text` and that `wide` does not have."""
+    places = [place for place, char in enumerate(text) if not char.isspace()]
+    words = wide.split()
+    if "".join(words) != "".join(text[place] for place in places):
+        return text
+    closed = set()
+    start = 0
+    for word in words:
+        word_places = places[start:start + len(word)]
+        start += len(word)
+        gaps = [place + 1 for place, after in zip(word_places, word_places[1:]) if after == place + 2]
+        # In spaced-out print most characters stand alone. Kerning can join a few of them.
+        if sum(map(str.isalnum, word)) >= 5 and 3 * len(gaps) >= 2 * (len(word) - 1):
+            closed.update(gaps)
+        elif in_numbers:
+            closed.update(gap for gap in gaps if _NUMBER_GAP.search(text, max(gap - 2, 0), gap + 3))
+    return "".join(char for place, char in enumerate(text) if place not in closed or char != " ")
 
 
 def searchable_title_text(file_title):
@@ -476,7 +534,7 @@ def build_index_document(
             hash_complete = True
             continue
         try:
-            content = page.extract_text() or ""
+            content = extract_page_text(page)
         except Exception as e:
             logger.warning(f"Text extraction failed on page {page_num + 1} of {file_path}: {e}")
             content = ""  # fallback so indexing continues
@@ -532,7 +590,7 @@ def calculate_text_hash(file_path):
                 if not hasattr(page, "extract_text"):
                     logger.warning(f"Skipping non-standard page object at index {i} in {file_path}")
                     continue
-                content = page.extract_text() or ""
+                content = extract_page_text(page)
                 hash_sha256.update(content.encode("utf-8", errors="replace"))
             except Exception as e:
                 logger.warning(f"Failed to extract text from page {i + 1} in {file_path}: {e}")

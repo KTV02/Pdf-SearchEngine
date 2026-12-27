@@ -1,10 +1,14 @@
 """Format and ranking regressions using real indexes and the public search route."""
+import time
 from pathlib import Path
 
 import pytest
 from whoosh import index
 
-from indexing import PAGE_ENDS_FIELD, create_index_schema, has_search_v2, index_document_for_schema
+from indexing import (
+    _UNLIMITED_ANALYZER, PAGE_ENDS_FIELD, build_index_document, create_index_schema, has_search_v2,
+    index_document_for_schema, open_index, pdf_missing_readable_page_tree,
+)
 from test_backend_units import create_test_index, search_ids, write_text_pdf
 
 
@@ -322,7 +326,7 @@ def test_remote_recovery_leaves_local_rebuild_in_progress(backend_module):
 
 
 def test_v3_byte_identical_uploads_and_blank_pdfs(backend_module):
-    from PyPDF2 import PdfWriter
+    from pypdf import PdfWriter
 
     module = backend_module
     ix = create_test_index(module, 3)
@@ -411,3 +415,63 @@ def test_v3_groups_similar_documents(backend_module):
     assert response.status_code == 200
     hit, = response.json["results"]
     assert hit["id"] in {"variant-a", "variant-b"} and hit["has_versions"]
+
+
+def raw_pdf(*objects):
+    """A PDF of exactly these objects. The first one is the catalog."""
+    data, offsets = b"%PDF-1.4\n", []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(data))
+        data += b"%d 0 obj\n%s\nendobj\n" % (number, body)
+    table = b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    return data + b"xref\n0 %d\n0000000000 65535 f \n%strailer << /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF" % (
+        len(objects) + 1, table, len(objects) + 1, len(data))
+
+
+def one_page_pdf(content):
+    return raw_pdf(
+        b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+
+
+def test_page_content_that_ends_in_a_comment_is_indexed(tmp_path):
+    # PyPDF2 never returned from this page (CVE-2023-36464).
+    path = tmp_path / "comment.pdf"
+    path.write_bytes(one_page_pdf(b"BT /F1 12 Tf 20 20 Td (Beispieltext) Tj ET %"))
+    assert "Beispieltext" in build_index_document(str(path), "comment")["content"]
+
+
+def test_pdf_without_page_tree_is_indexed_by_its_name(tmp_path):
+    path = tmp_path / "Beispieltext 2024.pdf"
+    path.write_bytes(raw_pdf(b"<< /Type /Catalog >>"))
+    assert pdf_missing_readable_page_tree(str(path))
+    with pytest.raises(RuntimeError, match="no readable page tree"):
+        build_index_document(str(path), path.name)
+    document = build_index_document(str(path), path.name, allow_metadata_only=True)
+    assert "Beispieltext" in document["content"] and document["years"] == "2024"
+    path.write_bytes(b"no PDF")
+    assert not pdf_missing_readable_page_tree(str(path))
+
+
+def test_long_rows_of_numbers_do_not_block_indexing(tmp_path):
+    schema = create_index_schema()
+    for field in ("title", "content"):
+        schema[field].analyzer = _UNLIMITED_ANALYZER
+    index.create_in(str(tmp_path), schema)
+    ix = open_index(str(tmp_path))
+    row = ",".join(["111"] * 50_000)
+    longest = "'".join(["123"] * 40) + ".56"  # The limit does not reach real numbers,
+    identifier = "1234567890" * 20  # and digits without separators have none.
+    started = time.monotonic()
+    with ix.writer() as writer:
+        writer.add_document(**index_document_for_schema(ix, {
+            "id": "row", "title": "row", "path": "/row",
+            "content": f"{row} {longest} {identifier} 1.234.567,89 01.02.2024", "years": ""}))
+    assert time.monotonic() - started < 20  # Two minutes without the limit.
+    ix = index.open_dir(str(tmp_path))
+    assert ix.schema["content"].analyzer == create_index_schema()["content"].analyzer
+    with ix.searcher() as searcher:
+        words = {word.decode() for word in searcher.lexicon("content")}
+    assert {"111", longest, identifier, "1.234.567,89", "01.02.2024"} <= words

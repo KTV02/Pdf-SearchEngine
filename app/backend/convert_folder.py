@@ -1,6 +1,6 @@
 import time
 import psutil  # To monitor system resources
-from PyPDF2 import PdfReader, PdfWriter
+from pypdf import PdfReader, PdfWriter
 from pdf2image import convert_from_path
 from pytesseract import image_to_pdf_or_hocr, pytesseract, Output
 from io import BytesIO
@@ -158,10 +158,6 @@ def convert_pdf_to_searchable(input_pdf_path, output_pdf_path, should_pause=None
                 if not images or len(images) == 0:
                     logger.warning(f"No images returned for page {page_number}. Skipping...")
                     writer.add_page(reader.pages[page_number-1])
-                    # Save progress incrementally to avoid loss in case of failure
-                    with open(output_pdf_path, "wb") as f_out:
-                        writer.write(f_out)
-
                     continue
 
                 image = images[0]  # There should be only one image for this page
@@ -176,15 +172,20 @@ def convert_pdf_to_searchable(input_pdf_path, output_pdf_path, should_pause=None
                 ocr_page = PdfReader(page_stream)
                 writer.add_page(ocr_page.pages[0])
                 logger.info(f"OCR completed for page {page_number}.")
-
-                # Save progress incrementally to avoid loss in case of failure
-                with open(output_pdf_path, "wb") as f_out:
-                    writer.write(f_out)
             except Exception as page_error:
                 if getattr(page_error, "coordinator_pause_requested", False):
                     raise
                 logger.error(f"Error processing page {page_number}: {page_error}", exc_info=True)
+                # The result can replace the uploaded file, so keep the page without text.
+                try:
+                    writer.add_page(reader.pages[page_number-1])
+                except Exception as copy_error:
+                    logger.error(f"Page {page_number} is not readable and is left out: {copy_error}")
 
+        # Once at the end: after every page, a long scan would write many gigabytes.
+        if len(writer.pages):
+            with open(output_pdf_path, "wb") as f_out:
+                writer.write(f_out)
         logger.info(f"OCR completed successfully for: {input_pdf_path}")
 
     except Exception as e:

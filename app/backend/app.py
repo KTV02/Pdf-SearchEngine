@@ -5,7 +5,7 @@ from whoosh.fields import Schema, TEXT, ID
 from whoosh.query import And, AndNot, ConstantScoreQuery, Or, Phrase, Term
 from whoosh.reading import TermNotFound
 from whoosh.analysis import StemmingAnalyzer
-from PyPDF2 import PdfReader, PdfWriter
+from pypdf import PdfReader, PdfWriter
 from remote_workers import (
     ARCHIVE_INDEX_DIR as REMOTE_WORKER_ARCHIVE_INDEX_DIR,
     STAGING_DIRNAME as REMOTE_WORKER_STAGING_DIRNAME,
@@ -33,6 +33,7 @@ from indexing import (
     calculate_file_md5,
     calculate_text_hash,
     create_index_schema,
+    extract_page_text,
     has_search_v2,
     index_document_for_schema,
     join_search_lines,
@@ -8202,7 +8203,7 @@ def find_hit_page():
                 needle = query.lower()
                 for i, page in enumerate(reader.pages):
                     try:
-                        text = page.extract_text() or ""
+                        text = extract_page_text(page)
                     except Exception as e:
                         logger.warning(f"Text extraction failed on page {i + 1} of {pdf_path}: {e}")
                         continue
@@ -9252,7 +9253,7 @@ def read_pdf_text(file_path):
 
     for page_num, page in enumerate(reader.pages):
         try:
-            all_content.append(page.extract_text() or "")
+            all_content.append(extract_page_text(page))
         except Exception as e:
             logger.warning(f"Text extraction failed on page {page_num + 1} of {file_path}: {e}")
             all_content.append("")
