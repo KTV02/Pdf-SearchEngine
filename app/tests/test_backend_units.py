@@ -3573,6 +3573,53 @@ def test_onedrive_pdf_without_a_type_is_an_error(backend_module, onedrive, monke
         backend_module.list_onedrive_pdf_files(onedrive.connection, "")
 
 
+def test_onedrive_subfolders_are_listed_by_id(backend_module, onedrive, monkeypatch):
+    """So a folder is found also if somebody renames or moves it during the listing."""
+    monkeypatch.setattr(backend_module, "ensure_onedrive_remote_folder_path", lambda *_args: {})
+    onedrive.answers = [
+        FakeCloudResponse(200, {"value": [{"id": "A!1", "name": "a", "folder": {}}]}),
+        FakeCloudResponse(200, {"value": [{"id": "A!2", "name": "b.pdf", "file": {}}]}),
+    ]
+    file, = backend_module.list_onedrive_pdf_files(onedrive.connection, "Tracked")
+    assert (file["relative_path"], file["remote_path"]) == ("a/b.pdf", "Tracked/a/b.pdf")
+    assert [url.partition("/me/drive")[2] for _, url, _ in onedrive.calls] == [
+        "/root:/Tracked:/children", "/items/A%211/children"]
+
+
+@pytest.mark.parametrize("provider", ["onedrive", "google_drive"])
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_folder_deleted_during_a_cloud_listing_is_left_out(backend_module, monkeypatch, provider, confirmed):
+    def folder(name):
+        return {"id": name, "name": name, "folder": {}, "mimeType": backend_module.GOOGLE_DRIVE_FOLDER_MIME_TYPE}
+
+    def pdf(name):
+        return {"id": name, "name": name, "file": {}, "mimeType": "application/pdf"}
+
+    # Somebody deletes "old" while its subfolder is listed.
+    answers = {
+        "root": [[folder("old"), folder("new")], [folder("new")] if confirmed else [folder("old"), folder("new")]],
+        "old": [[pdf("a.pdf"), folder("inner")], None],
+        "inner": [None],
+        "new": [[pdf("b.pdf")]],
+    }
+
+    def list_children(_connection, parent, folder_id=None):
+        answer = answers[folder_id or parent or "root"].pop(0)
+        if answer is None:
+            raise backend_module.CloudRequestError("Cloud", graph_error(404, "itemNotFound"))
+        return answer
+
+    monkeypatch.setattr(backend_module, f"ensure_{provider}_remote_folder_path", lambda *_args: {"id": "root"})
+    monkeypatch.setattr(backend_module, f"{provider}_list_children", list_children)
+    list_files = getattr(backend_module, f"list_{provider}_pdf_files")
+    if confirmed:
+        assert [item["relative_path"] for item in list_files({}, "")] == ["new/b.pdf"]
+    else:
+        # Not deleted, so its files must stay in the index.
+        with pytest.raises(RuntimeError, match="HTTP 404"):
+            list_files({}, "")
+
+
 @pytest.mark.parametrize("last_page", [{}, {"value": None}, {"error": "odd"}])
 def test_incomplete_onedrive_listing_is_an_error(backend_module, onedrive, last_page):
     onedrive.answers = [

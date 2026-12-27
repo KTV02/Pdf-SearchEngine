@@ -61,7 +61,8 @@ import shutil
 import zipfile
 import re
 import logging
-from functools import lru_cache, wraps
+from contextlib import contextmanager
+from functools import lru_cache, partial, wraps
 from werkzeug.exceptions import HTTPException
 from werkzeug.wsgi import ClosingIterator
 from datetime import datetime, timedelta, timezone
@@ -2118,6 +2119,7 @@ class CloudRequestError(RuntimeError):
 
     def __init__(self, provider_name, response):
         super().__init__(f"{provider_name} request failed (HTTP {response.status_code}): {graph_error_message(response)}")
+        self.status_code = response.status_code
         # True if the error is about the requested item, e.g. a blocked file, and
         # says nothing about the connection or other items.
         self.concerns_one_item = (
@@ -2338,8 +2340,27 @@ def cloud_listing_page(payload, key):
     return entries
 
 
-def onedrive_list_children(connection, remote_folder_path):
-    endpoint = onedrive_path_endpoint(remote_folder_path, "/children")
+@contextmanager
+def cloud_subfolder(folder_id, list_parent, pdf_files):
+    """
+    For the listing of a subfolder, which adds to `pdf_files`. A large cloud takes many
+    minutes to list. A subfolder that somebody deletes meanwhile is left out, like one
+    that was deleted before. Its parent must confirm that: every other error is an
+    error, because files that are missing in the listing are removed from the index.
+    """
+    files_before = len(pdf_files)
+    try:
+        yield
+    except CloudRequestError as error:
+        if error.status_code != 404 or any(child.get("id") == folder_id for child in list_parent()):
+            raise
+        del pdf_files[files_before:]
+
+
+def onedrive_list_children(connection, remote_folder_path, folder_id=None):
+    """`folder_id` finds the folder also if it was renamed or moved meanwhile."""
+    endpoint = (onedrive_item_id_endpoint(folder_id, "/children") if folder_id
+                else onedrive_path_endpoint(remote_folder_path, "/children"))
     children = []
     while endpoint:
         payload = microsoft_graph_json(connection, "GET", endpoint)
@@ -2392,8 +2413,9 @@ def list_onedrive_pdf_files(connection, remote_root_path):
 
     pdf_files = []
 
-    def walk(current_remote_path, relative_parent):
-        for child in onedrive_list_children(connection, current_remote_path):
+    def walk(current_remote_path, relative_parent, folder_id=None):
+        list_folder = partial(onedrive_list_children, connection, current_remote_path, folder_id)
+        for child in list_folder():
             name = str(child.get("name") or "").strip()
             if not name or name.startswith("._") or name == CLOUD_INTERNAL_FOLDER:
                 continue
@@ -2403,7 +2425,8 @@ def list_onedrive_pdf_files(connection, remote_root_path):
             child_relative_path = join_cloud_path(relative_parent, name)
             child_remote_path = join_cloud_path(current_remote_path, name)
             if isinstance(child.get("folder"), dict):
-                walk(child_remote_path, child_relative_path)
+                with cloud_subfolder(child.get("id"), list_folder, pdf_files):
+                    walk(child_remote_path, child_relative_path, child.get("id"))
                 continue
             if isinstance(child.get("file"), dict) and name.lower().endswith(".pdf"):
                 pdf_files.append({
@@ -2657,14 +2680,16 @@ def list_google_drive_pdf_files(connection, remote_root_path):
     pdf_files = []
 
     def walk(parent_id, current_remote_path, relative_parent):
-        for child in google_drive_list_children(connection, parent_id):
+        list_folder = partial(google_drive_list_children, connection, parent_id)
+        for child in list_folder():
             name = str(child.get("name") or "").strip()
             if not name or name.startswith("._") or name == CLOUD_INTERNAL_FOLDER:
                 continue
             child_relative_path = join_cloud_path(relative_parent, name)
             child_remote_path = join_cloud_path(current_remote_path, name)
             if child.get("mimeType") == GOOGLE_DRIVE_FOLDER_MIME_TYPE:
-                walk(child.get("id"), child_remote_path, child_relative_path)
+                with cloud_subfolder(child.get("id"), list_folder, pdf_files):
+                    walk(child.get("id"), child_remote_path, child_relative_path)
                 continue
             if child.get("mimeType") == "application/pdf" or name.lower().endswith(".pdf"):
                 pdf_files.append({
