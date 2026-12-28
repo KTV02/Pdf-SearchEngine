@@ -1690,7 +1690,7 @@ def test_ocr_passes_german_and_english_to_tesseract(monkeypatch, tmp_path):
 
     monkeypatch.setattr(convert_folder, "get_pdf_page_count", lambda path: 1)
     monkeypatch.setattr(convert_folder, "wait_for_resources", lambda should_pause: None)
-    monkeypatch.setattr(convert_folder, "convert_from_path", lambda *args, **kwargs: [Image.new("RGB", (10, 10))])
+    monkeypatch.setattr(convert_folder, "convert_from_path", lambda *args, **kwargs: [Image.new("RGB", (10, 10), "black")])
     monkeypatch.setattr(convert_folder, "correct_image_orientation", lambda image: image)
     monkeypatch.setattr(convert_folder, "image_to_pdf_or_hocr", fake_ocr)
 

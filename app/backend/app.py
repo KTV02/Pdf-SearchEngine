@@ -34,6 +34,9 @@ from indexing import (
     calculate_file_md5,
     calculate_text_hash,
     create_index_schema,
+    document_pages,
+    has_searchable_text,
+    index_document_from_pages,
     extract_page_text,
     has_search_v2,
     index_document_for_schema,
@@ -70,7 +73,9 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from werkzeug.datastructures import MultiDict
 import subprocess
-from convert_folder import convert_pdf_to_searchable
+from convert_folder import (
+    convert_pdf_to_searchable, page_has_searchable_text, recognize_missing_page_text,
+)
 import uuid
 import img2pdf
 from PIL import Image
@@ -8685,7 +8690,7 @@ def preview():
 
 def is_pdf_searchable(pdf_path):
     """
-    Check if a PDF is already searchable. Bypass owner restrictions if needed.
+    Check whether every page already has searchable text.
     """
     try:
         with open(pdf_path, "rb") as source:  # With the path, pypdf loads the whole file.
@@ -8700,10 +8705,7 @@ def is_pdf_searchable(pdf_path):
                     logger.warning(f"Failed to decrypt PDF '{pdf_path}': {e}")
                     return False  # Treat as not searchable if decryption fails
 
-            # Check if text can be extracted from any page
-            for page in reader.pages:
-                if extract_page_text(page):
-                    return True  # PDF is searchable
+            return bool(reader.pages) and all(page_has_searchable_text(page) for page in reader.pages)
     except Exception as e:
         logger.error(f"Error checking PDF readability: {e}")
     return False  # PDF is not searchable
@@ -9367,7 +9369,7 @@ def extract_pdf_text_content(file_path, file_title="", allow_ocr=False):
     text_content = read_pdf_text(file_path)
     ocr_output_path = None
 
-    if allow_ocr and not text_content.strip():
+    if allow_ocr and not is_pdf_searchable(file_path):
         base_path, extension = os.path.splitext(file_path)
         ocr_output_path = f"{base_path}_similarity_ocr{extension}"
         try:
@@ -9393,9 +9395,12 @@ def maintain_index():
         index_name = data.get("index_name")
         action = data.get("action")
 
-        if not index_name or action not in ["optimize", "rebuild"]:
-            return jsonify({"error": "index_name and valid action (optimize/rebuild) are required"}), 400
+        if not index_name or action not in ["optimize", "rebuild", "ocr"]:
+            return jsonify({"error": "index_name and valid action (optimize/rebuild/ocr) are required"}), 400
         ensure_index_access(index_name, action="write")
+
+        if action == "ocr":
+            ensure_admin_access()
 
         index_path = os.path.join(INDEX_FOLDER, index_name)
         pdf_folder = os.path.join(PDF_FOLDER, index_name)
@@ -9410,6 +9415,10 @@ def maintain_index():
         # Enqueue the task
         task_id = str(uuid.uuid4())
         update_task_status(task_id, "queued", message=f"Queued maintenance task '{action}",index_name=index_name)
+        if action == "ocr":
+            save_paused_indexing_task(task_id, {
+                "job_type": "maintenance_ocr", "index_name": index_name, "action": action,
+            })
         notify_coordinator("task_queued", index_name, task_id, f"maintenance_{action}", {"action": action})
         task_queue.enqueue(index_name, perform_maintenance_task, index_name, action, task_id)
         return jsonify({
@@ -9429,6 +9438,9 @@ def maintain_index():
 
 def perform_maintenance_task(index_name, action, task_id):
     try:
+        if action == "ocr":
+            refresh_index_ocr(index_name, task_id)
+            return
         job_type = f"maintenance_{action}"
         wait_before_indexing_task(
             index_name,
@@ -9469,6 +9481,8 @@ def perform_maintenance_task(index_name, action, task_id):
                 "failed_count": len(result["failed_files"]),
             })
     except Exception as e:
+        if action == "ocr":
+            clear_paused_indexing_task(task_id)
         logger.error(f"💥 Error during index maintenance: {e}", exc_info=True)
         update_task_status(task_id, "failed", message=str(e), result=interrupted_cloud_result(e), index_name=index_name)
         notify_coordinator("task_failed", index_name, task_id, f"maintenance_{action}", {
@@ -9476,6 +9490,160 @@ def perform_maintenance_task(index_name, action, task_id):
             "error": str(e),
         })
 
+
+
+def refresh_index_ocr(index_name, task_id):
+    """Fill gaps in stored page text inside the index's normal write queue."""
+    job_type = "maintenance_ocr"
+    state = list_paused_indexing_tasks(index_name).get(task_id, {})
+    progress = dict(state.get("progress") or {})
+    for key in ("checked_documents", "updated_documents", "added_page_texts", "pages_without_text"):
+        progress.setdefault(key, 0)
+    progress.setdefault("failed_files", [])
+    progress.setdefault("failed_count", 0)
+    last_id = state.get("last_id") or ""
+    ix, _ = create_or_open_index(index_name, check_access=False)
+    metadata = ensure_document_metadata(index_name, ix=ix)
+    config = load_index_config(index_name)
+    cloud_root = (config.get("cloud") or {}).get("root_path")
+    pending = []
+    cached_pages = set()
+
+    def checkpoint():
+        if pending:
+            with ix.writer() as writer:
+                for document in pending:
+                    writer.update_document(**index_document_for_schema(ix, document))
+            save_document_metadata(index_name, metadata)
+            pending.clear()
+        save_paused_indexing_task(task_id, pause_state())
+        for folder in cached_pages:
+            shutil.rmtree(folder, ignore_errors=True)
+        cached_pages.clear()
+
+    def pause_state():
+        return {
+            "action": "ocr", "job_type": job_type, "index_name": index_name,
+            "last_id": last_id, "progress": progress, "keep_until_finished": True,
+        }
+
+    check_coordinator = make_coordinator_pause_checker(task_id)
+
+    def should_pause():
+        if check_coordinator:
+            check_coordinator()
+        if task_queue.backup_asks():
+            raise BackupWaiting()
+
+    def process(document, entry):
+        path = document["path"]
+        root = cloud_root if entry["source"] == "cloud" else get_index_pdf_folder(index_name)
+        if not root or not path_within(root, path) or path != entry["path"]:
+            raise RuntimeError("The PDF is outside its index storage")
+        before = file_stat_payload(path)
+        file_hash = calculate_file_hash(path)
+        if entry.get("file_hash") and entry["file_hash"] != file_hash:
+            raise RuntimeError("The indexed PDF changed. Sync or rebuild its index first.")
+        pages = list(document_pages(document))
+        with open(path, "rb") as source:
+            reader = PdfReader(source)
+            if PAGE_ENDS_FIELD not in document and len(reader.pages) != 1:
+                # The oldest indexes are missing page boundaries. Compare the exact
+                # native texts before attributing any stored text to particular pages.
+                native = [extract_page_text(page) for page in reader.pages]
+                if has_searchable_text(pages[0]) and pages[0].strip() != "\n".join(native).strip():
+                    raise RuntimeError("Stored text has no reliable page boundaries")
+                pages = native
+            if len(pages) != len(reader.pages):
+                raise RuntimeError("Indexed page count differs from the PDF")
+            folder = ocr_pages_folder(file_hash, text_only=True)
+            recovered = missing = 0
+            for offset, text in enumerate(pages):
+                if has_searchable_text(text):
+                    continue
+                new = recognize_missing_page_text(path, reader.pages[offset], offset + 1, should_pause, folder)
+                if has_searchable_text(new):
+                    pages[offset] = new
+                    recovered += 1
+                else:
+                    missing += 1
+
+        if file_stat_payload(path) != before:
+            raise RuntimeError("The PDF changed while checking its pages")
+        cached_pages.add(folder)
+        progress["pages_without_text"] += missing
+        if not recovered:
+            return
+
+        replacement = index_document_from_pages(pages, document["title"], path, document["id"], file_hash)
+        if CLOUD_FILE_CHECKSUM_FIELD in document:
+            replacement[CLOUD_FILE_CHECKSUM_FIELD] = document[CLOUD_FILE_CHECKSUM_FIELD]
+        pending.append(replacement)
+        entry.update(content_hash=replacement["content_hash"], file_hash=file_hash, indexed_at=utc_now_iso(),
+                     years=replacement["years"].split(",") if replacement["years"] else [])
+        progress["updated_documents"] += 1
+        progress["added_page_texts"] += recovered
+
+    wait_before_indexing_task(index_name, task_id, job_type, pause_state=pause_state())
+    notify_coordinator("task_started", index_name, task_id, job_type, {"action": "ocr"})
+    last_saved = time.monotonic()
+    with ix.searcher() as searcher:
+        for doc_id in sorted(metadata["documents"]):
+            if doc_id <= last_id:
+                continue
+            document = searcher.document(id=doc_id)
+            if not document:
+                continue
+            if PAGE_ENDS_FIELD not in document or not all(map(has_searchable_text, document_pages(document))):
+                while True:
+                    update_task_status(task_id, "processing", message="Checking PDF pages for missing text…",
+                                       result=dict(progress), index_name=index_name)
+                    try:
+                        with task_queue.at_rest(index_name, saved=False):
+                            process(document, metadata["documents"][doc_id])
+                        break
+                    except BackupWaiting:
+                        checkpoint()
+                        task_queue.let_backup_run(index_name)
+                    except CoordinatorPauseRequested as pause:
+                        checkpoint()
+                        release_current_job_and_wait_for_resume(
+                            index_name, task_id, job_type, pause.status, [document["path"]], None,
+                            pause_state(), dict(progress), "Page OCR paused by the coordinator.",
+                            "Page OCR resumed.",
+                        )
+                    except Exception as error:
+                        if len(progress["failed_files"]) < 200:
+                            progress["failed_files"].append({"file": document["title"], "error": str(error)})
+                        progress["failed_count"] += 1
+                        break
+                progress["checked_documents"] += 1
+            last_id = doc_id
+            if len(pending) >= CLOUD_INDEX_CHECKPOINT_DOCUMENTS or time.monotonic() - last_saved >= 60:
+                checkpoint()
+                last_saved = time.monotonic()
+    checkpoint()
+    clear_paused_indexing_task(task_id)
+    update_task_status(task_id, "done", message="Page OCR completed.", result=progress, index_name=index_name)
+    notify_coordinator("task_finished", index_name, task_id, job_type, {"action": "ocr"})
+
+
+def carry_forward_page_text(previous, replacement):
+    """Keep OCR added to the index when a rebuild reads the same PDF bytes."""
+    if (not previous or not replacement.get(FILE_HASH_FIELD)
+            or previous.get(FILE_HASH_FIELD) != replacement[FILE_HASH_FIELD]
+            or PAGE_ENDS_FIELD not in previous or PAGE_ENDS_FIELD not in replacement):
+        return replacement
+    old_pages = list(document_pages(previous))
+    pages = list(document_pages(replacement))
+    if len(old_pages) != len(pages):
+        return replacement
+    combined = [new if has_searchable_text(new) else old for old, new in zip(old_pages, pages)]
+    if pages == combined:
+        return replacement
+    return index_document_from_pages(
+        combined, replacement["title"], replacement["path"], replacement["id"], replacement[FILE_HASH_FIELD],
+    )
 
 
 def rebuild_local_index(index_name, task_id, index_path, config):
@@ -9517,6 +9685,8 @@ def rebuild_local_index(index_name, task_id, index_path, config):
                     name = entry["name"]
                     try:
                         document = build_index_document(path, name, byte_identity=True)
+                        if live and path in live.uploads:
+                            document = carry_forward_page_text(live.document(live.uploads[path]), document)
                     except Exception as error:
                         if repairing:
                             raise RuntimeError(f"Cannot repair the index because {name} is unreadable") from error
@@ -10992,7 +11162,17 @@ def apply_remote_changes(ix, job, manifest, summary, config):
         added_names = {entry["name"] for entry in added}
         failed = [item for item in duplicates.values() if item["file"] in current and item["file"] not in added_names]
         cloud_documents = list(live.cloud.values()) if live else []
-        if not removed and not added and not cloud_documents:
+        preserved = []
+        if live:
+            with ix.searcher() as searcher:
+                for document in searcher.all_stored_fields():
+                    docnum = live.uploads.get(document["path"])
+                    if docnum is None:
+                        continue
+                    replacement = carry_forward_page_text(live.document(docnum), document)
+                    if replacement is not document:
+                        preserved.append(replacement)
+        if not removed and not added and not cloud_documents and not preserved:
             return 0, 0, failed
 
         update_task_status(job["task_id"], "processing",
@@ -11014,6 +11194,10 @@ def apply_remote_changes(ix, job, manifest, summary, config):
             return True
 
         try:
+            removed_ids = {ids_by_file.get(entry["n"]) for entry in removed}
+            for document in preserved:
+                if document["id"] not in removed_ids:
+                    writer.update_document(**index_document_for_schema(ix, document))
             for entry in removed:
                 doc_id = ids_by_file.get(entry["n"])
                 if doc_id is not None:
@@ -11023,6 +11207,8 @@ def apply_remote_changes(ix, job, manifest, summary, config):
                 path = os.path.join(pdf_folder, entry["name"])
                 try:
                     document = build_index_document(path, entry["name"], byte_identity=True)
+                    if live and path in live.uploads:
+                        document = carry_forward_page_text(live.document(live.uploads[path]), document)
                 except Exception as error:
                     if live is None:
                         raise RuntimeError(f"Neither {entry['name']} nor the current index can be read, so its "

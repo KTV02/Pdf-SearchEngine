@@ -2,6 +2,7 @@ import tempfile
 import time
 import psutil  # To monitor system resources
 from pypdf import PdfReader, PdfWriter
+from indexing import extract_page_text, has_searchable_text
 from pdf2image import convert_from_path
 from pytesseract import image_to_pdf_or_hocr, pytesseract, Output
 from io import BytesIO
@@ -106,12 +107,14 @@ def get_pdf_page_count(pdf_path):
         raise
 
 
-def recognize_page(input_pdf_path, page_number, text_only=False):
+def recognize_page(input_pdf_path, page_number, text_only=False, *, max_pixels=None):
     """
     OCR one page. Returns it as a PDF, or None if the page gives no image.
     With `text_only` the PDF has the invisible text layer, but not the image.
     """
     page = {"first_page": page_number, "last_page": page_number, "poppler_path": poppler_path}
+    if max_pixels:
+        page["size"] = max_pixels
     try:
         images = convert_from_path(input_pdf_path, dpi=200, **page)
     except Exception as e:
@@ -121,6 +124,8 @@ def recognize_page(input_pdf_path, page_number, text_only=False):
 
     if not images:
         return None
+    if images[0].convert("L").getextrema() == (255, 255):
+        return None  # A completely white page has no text to recognize.
     if len(images) > 1:
         logger.error("multiple images found")
     return image_to_pdf_or_hocr(
@@ -156,6 +161,46 @@ def save_finished_page(path, pdf_bytes):
             os.remove(temp_path)
 
 
+def page_render_limit(page):
+    """Bound oversized scan canvases while retaining the usual DPI on normal pages."""
+    longest_side = max(abs(page.mediabox.width), abs(page.mediabox.height))
+    return 3200 if longest_side * 200 / 72 > 3200 else None
+
+
+def page_has_searchable_text(page):
+    try:
+        return has_searchable_text(extract_page_text(page))
+    except Exception:
+        logger.warning("Unable to extract the page's text layer. Trying OCR.", exc_info=True)
+        return False
+
+
+def recognize_missing_page_text(path, page, number, should_pause, pages_dir):
+    """Recover text for an index page without rewriting the source PDF."""
+    if should_pause:
+        should_pause()
+    try:
+        native = extract_page_text(page)
+    except Exception:
+        native = ""
+    if has_searchable_text(native):
+        return native
+    cache_path = os.path.join(pages_dir, f"{number}.pdf")
+    saved = read_finished_page(cache_path)
+    if saved is not None:
+        return extract_page_text(saved)
+
+    wait_for_resources(should_pause)
+    limit = page_render_limit(page)
+    options = {"max_pixels": limit} if limit else {}
+    pdf_bytes = recognize_page(path, number, text_only=True, **options)
+    if not pdf_bytes:
+        return ""
+    text = extract_page_text(PdfReader(BytesIO(pdf_bytes)).pages[0])
+    save_finished_page(cache_path, pdf_bytes)
+    return text
+
+
 def convert_pdf_to_searchable(input_pdf_path, output_pdf_path, should_pause=None, pages_dir=None, text_only=False):
     """
     Apply OCR to a PDF step-by-step to ensure stability and low resource usage,
@@ -163,7 +208,8 @@ def convert_pdf_to_searchable(input_pdf_path, output_pdf_path, should_pause=None
 
     `pages_dir` keeps each finished page. If the OCR is interrupted, the next call with
     the same folder continues there. The caller deletes it when the document is done.
-    With `text_only` the result has the recognized text, but not the images of the pages.
+    Pages with extractable text are copied as they are. With `text_only` the
+    newly recognized pages contain just the OCR text layer.
     """
     logger.info(f"Starting OCR for: {input_pdf_path}")
     source = None
@@ -192,25 +238,33 @@ def convert_pdf_to_searchable(input_pdf_path, output_pdf_path, should_pause=None
 
         # Process the PDF page-by-page
         for page_number in range(1, num_pages + 1):
+            if should_pause:
+                should_pause()
+            original = reader.pages[page_number - 1]
+            if page_has_searchable_text(original):
+                writer.add_page(original)
+                continue
             page_path = os.path.join(pages_dir, f"{page_number}.pdf") if pages_dir else None
             finished_page = read_finished_page(page_path) if page_path else None
             if finished_page is not None:
-                writer.add_page(finished_page)
+                writer.add_page(finished_page if has_searchable_text(extract_page_text(finished_page)) else original)
                 continue
-            if should_pause:
-                should_pause()
             logger.info(f"Processing page {page_number} of {num_pages} for {input_pdf_path}")
 
             # Wait for resources to be available
             wait_for_resources(should_pause)
 
             try:
-                pdf_bytes = recognize_page(input_pdf_path, page_number, text_only)
+                limit = page_render_limit(original)
+                render_options = {"max_pixels": limit} if limit else {}
+                pdf_bytes = recognize_page(input_pdf_path, page_number, text_only, **render_options)
                 if pdf_bytes is None:
                     logger.warning(f"No images returned for page {page_number}. Skipping...")
-                    writer.add_page(reader.pages[page_number-1])
+                    writer.add_page(original)
                     continue
-                writer.add_page(PdfReader(BytesIO(pdf_bytes)).pages[0])
+                recognized = PdfReader(BytesIO(pdf_bytes)).pages[0]
+                # A drawing or photo without text keeps its original quality.
+                writer.add_page(recognized if has_searchable_text(extract_page_text(recognized)) else original)
                 if page_path:
                     save_finished_page(page_path, pdf_bytes)
                 logger.info(f"OCR completed for page {page_number}.")
@@ -219,10 +273,7 @@ def convert_pdf_to_searchable(input_pdf_path, output_pdf_path, should_pause=None
                     raise
                 logger.error(f"Error processing page {page_number}: {page_error}", exc_info=True)
                 # The result can replace the uploaded file, so keep the page without text.
-                try:
-                    writer.add_page(reader.pages[page_number-1])
-                except Exception as copy_error:
-                    logger.error(f"Page {page_number} is not readable and is left out: {copy_error}")
+                writer.add_page(original)
 
         # Once at the end: after every page, a long scan would write many gigabytes.
         if len(writer.pages):

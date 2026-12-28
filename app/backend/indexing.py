@@ -471,6 +471,11 @@ def _fonts_with_identity_table(page):
     return fonts.values()
 
 
+def has_searchable_text(text):
+    """Match letters and numbers that can contribute to the search index."""
+    return any(char.isalnum() for char in text)
+
+
 def extract_page_text(page):
     """
     The text of a PDF page. pypdf also returns a space for a small gap, so that nobody
@@ -525,7 +530,6 @@ def build_index_document(
     Legacy indexes use the hash of the extracted page texts. Cloud callers
     pass their own document ID and the original file hash when indexing OCR.
     """
-    all_years = set()
     all_content = []
     metadata_only = False
 
@@ -563,22 +567,9 @@ def build_index_document(
             logger.warning(f"Text extraction failed on page {page_num + 1} of {file_path}: {e}")
             content = ""  # fallback so indexing continues
         all_content.append(content)
-        all_years.update(extract_years_from_text(content))
         if not hash_complete:
             text_hash.update(content.encode("utf-8", errors="replace"))
 
-    all_years.update(extract_years_from_title(file_title))
-    content_parts = list(all_content)
-    for title_text in (file_title, searchable_title_text(file_title)):
-        if title_text and title_text not in content_parts:
-            content_parts.append(title_text)
-    full_content = "\n".join(content_parts)
-    offset = 0
-    page_ends = []
-    for page in all_content or [""]:
-        offset += len(page)
-        page_ends.append(str(offset))
-        offset += 1
     if metadata_only:
         try:
             content_hash = file_hash or calculate_file_hash(file_path)
@@ -590,10 +581,38 @@ def build_index_document(
     if byte_identity and not file_hash:
         file_hash = calculate_file_hash(file_path)
 
+    return index_document_from_pages(
+        all_content, file_title, indexed_path or file_path,
+        document_id or (file_hash if byte_identity else content_hash), file_hash, content_hash=content_hash,
+    )
+
+
+def index_document_from_pages(pages, file_title, file_path, document_id, file_hash, *, content_hash=None):
+    """Build the same search fields from page text already extracted or recognized."""
+    if content_hash is None:
+        digest = hashlib.sha256()
+        for page in pages:
+            digest.update(page.encode("utf-8", errors="replace"))
+        content_hash = digest.hexdigest()
+    all_years = set()
+    for page in pages:
+        all_years.update(extract_years_from_text(page))
+    all_years.update(extract_years_from_title(file_title))
+    content_parts = list(pages)
+    for title_text in (file_title, searchable_title_text(file_title)):
+        if title_text and title_text not in content_parts:
+            content_parts.append(title_text)
+    full_content = "\n".join(content_parts)
+    offset = 0
+    page_ends = []
+    for page in pages or [""]:
+        offset += len(page)
+        page_ends.append(str(offset))
+        offset += 1
     return {
-        "id": document_id or (file_hash if byte_identity else content_hash),
+        "id": document_id,
         "title": file_title,
-        "path": indexed_path or file_path,
+        "path": file_path,
         "content": full_content,
         PAGE_ENDS_FIELD: ",".join(page_ends),
         "years": ",".join(map(str, sorted(all_years))),
