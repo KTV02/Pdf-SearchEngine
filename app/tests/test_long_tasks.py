@@ -584,6 +584,7 @@ def test_mixed_pdf_only_ocr_for_page_without_text(monkeypatch, computer, tmp_pat
         numbers.append(number)
         return recognized.read_bytes()
 
+    monkeypatch.setattr(convert_folder, "get_pdf_page_count", lambda path: 3)
     monkeypatch.setattr(convert_folder, "recognize_page", recognize)
     convert_folder.convert_pdf_to_searchable(str(source), str(output))
     assert numbers == [2]
