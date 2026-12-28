@@ -68,6 +68,10 @@ Each index can use standalone local storage, a cloud source, or a hybrid mode. T
 
 Text recognition of scans runs with low priority, so a busy computer only makes it slower. After a pause or a restart it continues at the next page.
 
+OneDrive, Google Drive and Dropbox build an inventory on the first sync. Subsequent manual and scheduled syncs use the provider's change feed. The app checks the configured folder and follows moves, renames and deletions. Google Drive also lists a folder when it enters the selected tree. Mounted folders still use filesystem checks.
+
+The private inventory and cursor live together in `.pdfsearchengine/provider_changes.json` inside the managed mirror. Keep this file private. An expired cursor or missing inventory triggers a fresh listing. OneDrive falls back to walking the configured folder if the drive rejects folder delta. Only complete listings replace the inventory. Downloads and indexing have separate checkpoints, so an unchanged feed still retries unfinished work.
+
 Deleting or appending to a cloud document changes its file in the cloud too. Google Drive allows several files with the same name in one folder, so there the app changes only a file whose content is the indexed one. If the file changed in Google Drive since the last sync, sync the index first. Documents indexed before this check was added need a unique name in their folder; a rebuild on the server adds the check to them.
 
 Set `BACKUP_ENABLED=true`, `BACKUP_INTERVAL_HOURS`, `BACKUP_RETENTION_COUNT`, and optionally `BACKUP_STORAGE_HOST_PATH` to enable scheduled snapshots, or use the Admin interface to run a backup. Snapshots can contain documents and credentials. Store them somewhere private and test restores independently; a backup on the same disk does not protect against disk loss. A backup does not wait until a running cloud sync is finished: the sync saves its progress, and continues after the copy.

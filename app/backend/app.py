@@ -1,5 +1,6 @@
 # pdfsearcheninge core that hosts backend and frontend for digitalizing pdfs from different sources
 from flask import Flask, request, jsonify, send_file, Response, send_from_directory, stream_with_context,g
+import cloud_changes
 from whoosh import index
 from whoosh.fields import Schema, TEXT, ID
 from whoosh.query import And, AndNot, ConstantScoreQuery, Or, Phrase, Term
@@ -2407,7 +2408,29 @@ def ensure_onedrive_remote_folder_path(connection, remote_folder_path):
     return current_item
 
 
-def list_onedrive_pdf_files(connection, remote_root_path):
+def list_onedrive_pdf_files(connection, remote_root_path, cache_path=None):
+    if cache_path:
+        try:
+            root = microsoft_graph_json(connection, "GET", onedrive_path_endpoint(remote_root_path),
+                                        params={"$select": "id,folder"})
+            root_id = cloud_changes.token(root.get("id"))
+            cloud_changes.require(isinstance(root.get("folder"), dict))
+
+            def read(previous):
+                return cloud_changes.onedrive(previous, remote_root_path, root_id,
+                                              partial(microsoft_graph_json, connection, "GET"))
+
+            return cloud_changes.refresh(cache_path, "onedrive", connection, remote_root_path, read)
+        except CloudRequestError as error:
+            # Some drives only support delta on the drive root. Stay within the configured folder.
+            if error.status_code not in (400, 501):
+                raise
+            logger.warning("OneDrive does not support this delta request, listing the folder")
+
+    return walk_onedrive_pdf_files(connection, remote_root_path)
+
+
+def walk_onedrive_pdf_files(connection, remote_root_path):
     remote_root_path = normalize_virtual_path(remote_root_path)
     ensure_onedrive_remote_folder_path(connection, remote_root_path)
 
@@ -2673,39 +2696,21 @@ def google_drive_list_children(connection, parent_id):
     )
 
 
-def list_google_drive_pdf_files(connection, remote_root_path):
-    remote_root_path = normalize_virtual_path(remote_root_path)
-    root_item = ensure_google_drive_remote_folder_path(connection, remote_root_path)
-    root_id = root_item.get("id") or "root"
-    pdf_files = []
+def list_google_drive_pdf_files(connection, remote_root_path, cache_path=None):
+    def get(endpoint, params):
+        return google_drive_json(connection, "GET", endpoint, params=params)
 
-    def walk(parent_id, current_remote_path, relative_parent):
-        list_folder = partial(google_drive_list_children, connection, parent_id)
-        for child in list_folder():
-            name = str(child.get("name") or "").strip()
-            if not name or name.startswith("._") or name == CLOUD_INTERNAL_FOLDER:
-                continue
-            child_relative_path = join_cloud_path(relative_parent, name)
-            child_remote_path = join_cloud_path(current_remote_path, name)
-            if child.get("mimeType") == GOOGLE_DRIVE_FOLDER_MIME_TYPE:
-                with cloud_subfolder(child.get("id"), list_folder, pdf_files):
-                    walk(child.get("id"), child_remote_path, child_relative_path)
-                continue
-            if child.get("mimeType") == "application/pdf" or name.lower().endswith(".pdf"):
-                pdf_files.append({
-                    "remote_item_id": child.get("id"),
-                    "relative_path": child_relative_path,
-                    "remote_path": child_remote_path,
-                    "title": name,
-                    "size": child.get("size"),
-                    "etag": child.get("md5Checksum"),
-                    "ctag": child.get("version"),
-                    "last_modified_at": child.get("modifiedTime"),
-                })
+    def read(previous):
+        if remote_root_path:
+            root = google_drive_folder_path(connection, remote_root_path)
+        else:
+            # Change records contain the actual ID, not the "root" alias.
+            root = get("/files/root", {"fields": "id"})
+        root_id = cloud_changes.token((root or {}).get("id"))
+        return cloud_changes.google_drive(previous, remote_root_path, root_id, get,
+                                          partial(google_drive_list_children, connection))
 
-    walk(root_id, remote_root_path, "")
-    pdf_files.sort(key=lambda item: item["relative_path"].lower())
-    return pdf_files
+    return cloud_changes.refresh(cache_path, "google_drive", connection, remote_root_path, read)
 
 
 def download_google_drive_file(connection, remote_item, local_path):
@@ -2877,18 +2882,6 @@ def dropbox_api_path(path_value):
     return f"/{normalized}" if normalized else ""
 
 
-def dropbox_relative_path(path_display, remote_root_path):
-    path_display = str(path_display or "").strip()
-    root_path = dropbox_api_path(remote_root_path)
-    if not path_display:
-        return ""
-    if root_path and path_display.lower().startswith(root_path.lower().rstrip("/") + "/"):
-        return normalize_virtual_path(path_display[len(root_path):])
-    if root_path and path_display.lower() == root_path.lower():
-        return ""
-    return normalize_virtual_path(path_display)
-
-
 DROPBOX_REPEATABLE_ENDPOINTS = {
     "/files/download",
     "/files/get_metadata",
@@ -2978,56 +2971,14 @@ def ensure_dropbox_remote_folder_path(connection, remote_folder_path):
     return current_item
 
 
-def list_dropbox_pdf_files(connection, remote_root_path):
-    remote_root_path = normalize_virtual_path(remote_root_path)
-    ensure_dropbox_remote_folder_path(connection, remote_root_path)
-    payload = dropbox_json(
-        connection,
-        "POST",
-        "/files/list_folder",
-        json={
-            "path": dropbox_api_path(remote_root_path),
-            "recursive": True,
-            "include_deleted": False,
-            "include_mounted_folders": True,
-            "include_non_downloadable_files": False,
-        },
-    )
-    entries = list(cloud_listing_page(payload, "entries"))
-    while payload.get("has_more") is not False:
-        if not payload.get("has_more") or not payload.get("cursor"):
-            raise RuntimeError("The cloud provider returned an incomplete file list")
-        payload = dropbox_json(
-            connection,
-            "POST",
-            "/files/list_folder/continue",
-            json={"cursor": payload["cursor"]},
-        )
-        entries.extend(cloud_listing_page(payload, "entries"))
+def list_dropbox_pdf_files(connection, remote_root_path, cache_path=None):
+    def post(endpoint, body):
+        return dropbox_json(connection, "POST", endpoint, json=body)
 
-    pdf_files = []
-    for entry in entries:
-        if entry.get(".tag") != "file":
-            continue
-        name = str(entry.get("name") or "").strip()
-        if not name or name.startswith("._") or not name.lower().endswith(".pdf"):
-            continue
-        relative_path = dropbox_relative_path(entry.get("path_display") or entry.get("path_lower"), remote_root_path)
-        if CLOUD_INTERNAL_FOLDER in PurePosixPath(relative_path).parts:
-            continue
-        pdf_files.append({
-            "remote_item_id": entry.get("id") or entry.get("path_lower"),
-            "relative_path": relative_path,
-            "remote_path": normalize_virtual_path((entry.get("path_display") or entry.get("path_lower") or "").lstrip("/")),
-            "title": name,
-            "size": entry.get("size"),
-            "etag": entry.get("content_hash"),
-            "ctag": entry.get("rev"),
-            "last_modified_at": entry.get("server_modified") or entry.get("client_modified"),
-        })
+    def read(previous):
+        return cloud_changes.dropbox(previous, remote_root_path, post)
 
-    pdf_files.sort(key=lambda item: item["relative_path"].lower())
-    return pdf_files
+    return cloud_changes.refresh(cache_path, "dropbox", connection, remote_root_path, read)
 
 
 def download_dropbox_file(connection, remote_item, local_path):
@@ -3267,7 +3218,8 @@ def sync_api_provider_connection_folder(index_name, config, provider, list_remot
     root_path = provider_documents_root(index_name, cloud, connection)
     os.makedirs(root_path, exist_ok=True)
 
-    remote_files = list_remote_files(connection, remote_root_path)
+    cache_path = os.path.join(root_path, CLOUD_INTERNAL_FOLDER, "provider_changes.json")
+    remote_files = list_remote_files(connection, remote_root_path, cache_path)
     remote_by_relative_path = {
         item["relative_path"]: item
         for item in remote_files
