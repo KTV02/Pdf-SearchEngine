@@ -2377,7 +2377,7 @@ def test_onedrive_cloud_sync_mirrors_remote_documents_before_indexing(backend_mo
     def fake_download(connection, remote_item, local_path):
         write_text_pdf(Path(local_path), "onedrive sync unique alpha")
 
-    monkeypatch.setattr(backend_module, "list_onedrive_pdf_files", lambda connection, remote_root_path: list(remote_files))
+    monkeypatch.setattr(backend_module, "list_onedrive_pdf_files", lambda connection, remote_root_path, cache: list(remote_files))
     monkeypatch.setattr(backend_module, "download_onedrive_file", fake_download)
     backend_module.save_index_config(
         "test_index",
@@ -2464,7 +2464,7 @@ def test_api_cloud_provider_sync_mirrors_remote_documents_before_indexing(
     def fake_download(connection, remote_item, local_path):
         write_text_pdf(Path(local_path), f"{provider} sync unique alpha")
 
-    monkeypatch.setattr(backend_module, list_func, lambda connection, remote_root_path: list(remote_files))
+    monkeypatch.setattr(backend_module, list_func, lambda connection, remote_root_path, cache: list(remote_files))
     monkeypatch.setattr(backend_module, download_func, fake_download)
     backend_module.save_index_config(
         "test_index",
@@ -3611,6 +3611,9 @@ def test_folder_deleted_during_a_cloud_listing_is_left_out(backend_module, monke
 
     monkeypatch.setattr(backend_module, f"ensure_{provider}_remote_folder_path", lambda *_args: {"id": "root"})
     monkeypatch.setattr(backend_module, f"{provider}_list_children", list_children)
+    if provider == "google_drive":
+        monkeypatch.setattr(backend_module, "google_drive_json", lambda *a, **k: {
+            "id": "root", "startPageToken": "first", "newStartPageToken": "last", "changes": []})
     list_files = getattr(backend_module, f"list_{provider}_pdf_files")
     if confirmed:
         assert [item["relative_path"] for item in list_files({}, "")] == ["new/b.pdf"]
@@ -3645,7 +3648,7 @@ def test_incomplete_google_drive_listing_is_an_error(backend_module, monkeypatch
 
 
 @pytest.mark.parametrize("pages,complete", [
-    ([{"entries": [], "has_more": True, "cursor": "c"}, {"entries": [], "has_more": False}], True),
+    ([{"entries": [], "has_more": True, "cursor": "c"}, {"entries": [], "has_more": False, "cursor": "last"}], True),
     ([{"entries": [], "has_more": True, "cursor": "c"}, {"has_more": False}], False),
     ([{"entries": []}], False),
     ([{"entries": [], "has_more": True}], False),
@@ -3785,7 +3788,7 @@ def mirrored_index(backend_module, onedrive, monkeypatch):
     mirror.downloads = []
     mirror.statuses = []
 
-    def remote_files(_connection, _path):
+    def remote_files(_connection, _path, cache=None):
         return [{
             "remote_item_id": name, "relative_path": name, "remote_path": f"Tracked/{name}", "title": name,
             "size": 1, "etag": text, "ctag": text, "last_modified_at": "2026-01-01T00:00:00Z",
@@ -4010,6 +4013,15 @@ def drive_index(backend_module, monkeypatch, tmp_path):
     def children(_connection, query, _fields):
         return [] if "'root' in parents" not in query else [dict(item) for item in drive.items]
 
+    def changes(_connection, method, endpoint, **kwargs):
+        if endpoint == "/changes/startPageToken":
+            return {"startPageToken": "start"}
+        if endpoint == "/changes":
+            return {"changes": [dict(fileId=item["id"], file=dict(item, parents=["root"]))
+                                for item in drive.items], "newStartPageToken": "next"}
+        return request(_connection, method, endpoint, **kwargs).json()
+
+    monkeypatch.setattr(module, "google_drive_json", changes)
     monkeypatch.setattr(module, "google_drive_list_files", children)
     monkeypatch.setattr(module, "google_drive_folder_path", lambda *_args, **_kwargs: {"id": "root"})
     monkeypatch.setattr(module, "google_drive_request", request)

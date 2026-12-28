@@ -2,6 +2,7 @@
 **
 !app.py
 !browser_security.py
+!cloud_changes.py
 !convert_folder.py
 !indexing.py
 !search_query.py

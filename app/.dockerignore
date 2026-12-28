@@ -8,6 +8,7 @@ email_processor/**
 tests/**
 !backend/app.py
 !backend/browser_security.py
+!backend/cloud_changes.py
 !backend/convert_folder.py
 !backend/indexing.py
 !backend/search_query.py
@@ -24,6 +25,7 @@ tests/**
 !tests/conftest.py
 !tests/test_backend_units.py
 !tests/test_browser_security.py
+!tests/test_cloud_changes.py
 !tests/test_browser_security_flask.py
 !tests/test_coordinator_auth_client.py
 !tests/test_email_processor_api.py
