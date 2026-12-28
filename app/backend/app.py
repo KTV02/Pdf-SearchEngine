@@ -9492,6 +9492,15 @@ def perform_maintenance_task(index_name, action, task_id):
 
 
 
+def is_own_pdf_path(index_name, path, source, cloud_root):
+    """Whether a PDF is in the storage of its index."""
+    if source != "cloud":
+        return path_within(get_index_pdf_folder(index_name), path)
+    # Documents stay in the managed folder of an earlier connection until they change.
+    return path_within(cloud_root, path) or path_within(
+        os.path.join(MANAGED_CLOUD_FOLDER, validate_index_name(index_name)), path)
+
+
 def refresh_index_ocr(index_name, task_id):
     """Fill gaps in stored page text inside the index's normal write queue."""
     job_type = "maintenance_ocr"
@@ -9537,8 +9546,7 @@ def refresh_index_ocr(index_name, task_id):
 
     def process(document, entry):
         path = document["path"]
-        root = cloud_root if entry["source"] == "cloud" else get_index_pdf_folder(index_name)
-        if not root or not path_within(root, path) or path != entry["path"]:
+        if path != entry["path"] or not is_own_pdf_path(index_name, path, entry["source"], cloud_root):
             raise RuntimeError("The PDF is outside its index storage")
         before = file_stat_payload(path)
         file_hash = calculate_file_hash(path)
