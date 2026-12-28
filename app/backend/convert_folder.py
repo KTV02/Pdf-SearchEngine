@@ -247,7 +247,7 @@ def convert_pdf_to_searchable(input_pdf_path, output_pdf_path, should_pause=None
             page_path = os.path.join(pages_dir, f"{page_number}.pdf") if pages_dir else None
             finished_page = read_finished_page(page_path) if page_path else None
             if finished_page is not None:
-                writer.add_page(finished_page)
+                writer.add_page(finished_page if has_searchable_text(extract_page_text(finished_page)) else original)
                 continue
             logger.info(f"Processing page {page_number} of {num_pages} for {input_pdf_path}")
 
@@ -262,7 +262,9 @@ def convert_pdf_to_searchable(input_pdf_path, output_pdf_path, should_pause=None
                     logger.warning(f"No images returned for page {page_number}. Skipping...")
                     writer.add_page(original)
                     continue
-                writer.add_page(PdfReader(BytesIO(pdf_bytes)).pages[0])
+                recognized = PdfReader(BytesIO(pdf_bytes)).pages[0]
+                # A drawing or photo without text keeps its original quality.
+                writer.add_page(recognized if has_searchable_text(extract_page_text(recognized)) else original)
                 if page_path:
                     save_finished_page(page_path, pdf_bytes)
                 logger.info(f"OCR completed for page {page_number}.")

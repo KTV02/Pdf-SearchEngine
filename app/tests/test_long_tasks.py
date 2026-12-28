@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import convert_folder
 import pytest
 import task_queue
-from pypdf import PdfReader
+from pypdf import PdfReader, PdfWriter
 from reportlab.pdfgen import canvas
 from test_backend_units import create_test_index, mirrored_index, onedrive, write_text_pdf  # noqa: F401
 
@@ -590,6 +590,22 @@ def test_mixed_pdf_only_ocr_for_page_without_text(monkeypatch, computer, tmp_pat
     assert numbers == [2]
     assert page_texts(output) == ["Originaltext", "Scanwort", "Digitaler Anhang"]
     assert page_texts(source) == ["Originaltext", "", "Digitaler Anhang"]
+
+
+def test_page_without_recognized_text_keeps_its_original(monkeypatch, computer, tmp_path):
+    source, output, pages = tmp_path / "source.pdf", tmp_path / "processed.pdf", tmp_path / "pages"
+    writer = PdfWriter()
+    writer.add_blank_page(width=300, height=500)
+    writer.write(source)
+    raster = tmp_path / "raster.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=100, height=100)
+    writer.write(raster)
+    monkeypatch.setattr(convert_folder, "get_pdf_page_count", lambda path: 1)
+    monkeypatch.setattr(convert_folder, "recognize_page", lambda *args, **options: raster.read_bytes())
+    for _ in ("recognized", "saved"):
+        convert_folder.convert_pdf_to_searchable(str(source), str(output), pages_dir=str(pages))
+        assert PdfReader(output).pages[0].mediabox.width == 300
 
 
 def test_index_ocr_fills_search_gap_without_replacing_pdf(backend_module, monkeypatch, tmp_path):
