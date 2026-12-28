@@ -608,6 +608,22 @@ def test_page_without_recognized_text_keeps_its_original(monkeypatch, computer, 
         assert PdfReader(output).pages[0].mediabox.width == 300
 
 
+def test_index_ocr_accepts_only_the_storage_of_the_index(backend_module, monkeypatch, tmp_path):
+    managed = tmp_path / "managed"
+    current = managed / "example" / "new" / "documents"
+    monkeypatch.setattr(backend_module, "MANAGED_CLOUD_FOLDER", str(managed))
+
+    def allowed(path, source="cloud"):
+        return backend_module.is_own_pdf_path("example", str(path), source, str(current))
+
+    assert allowed(current / "a.pdf")
+    assert allowed(managed / "example" / "earlier" / "documents" / "a.pdf")
+    assert not allowed(managed / "other" / "documents" / "a.pdf")
+    assert not allowed(managed / "example" / ".." / "other" / "a.pdf")
+    assert not allowed(current / "a.pdf", source="upload")
+    assert allowed(Path(backend_module.PDF_FOLDER) / "example" / "a.pdf", source="upload")
+
+
 def test_index_ocr_fills_search_gap_without_replacing_pdf(backend_module, monkeypatch, tmp_path):
     module = backend_module
     path = Path(module.PDF_FOLDER) / "test_index" / "mixed.pdf"
