@@ -58,6 +58,8 @@ def ocr(monkeypatch, tmp_path, computer):
         write_text_pdf(tmp_path / "recognized.pdf", f"{text} erkannt")
         return (tmp_path / "recognized.pdf").read_bytes()
 
+    # These synthetic pages stand for scans in the interruption tests.
+    monkeypatch.setattr(convert_folder, "page_has_searchable_text", lambda page: False)
     monkeypatch.setattr(convert_folder, "get_pdf_page_count", lambda path: len(page_texts(path)))
     monkeypatch.setattr(convert_folder, "recognize_page", recognize)
     return state
@@ -569,3 +571,57 @@ def test_backup_skips_settings_that_are_being_saved(backup):
     copied = {path.name for path in snapshot.rglob("*.json")}
     assert "document_metadata.json" in copied
     assert not {name for name in copied if name.startswith(".")}
+
+
+def test_mixed_pdf_only_ocr_for_page_without_text(monkeypatch, computer, tmp_path):
+    source, output = tmp_path / "source.pdf", tmp_path / "processed.pdf"
+    write_pages(source, ["Originaltext", "", "Digitaler Anhang"])
+    recognized = tmp_path / "recognized.pdf"
+    write_text_pdf(recognized, "Scanwort")
+    numbers = []
+
+    def recognize(path, number, text_only=False):
+        numbers.append(number)
+        return recognized.read_bytes()
+
+    monkeypatch.setattr(convert_folder, "recognize_page", recognize)
+    convert_folder.convert_pdf_to_searchable(str(source), str(output))
+    assert numbers == [2]
+    assert page_texts(output) == ["Originaltext", "Scanwort", "Digitaler Anhang"]
+    assert page_texts(source) == ["Originaltext", "", "Digitaler Anhang"]
+
+
+def test_index_ocr_fills_search_gap_without_replacing_pdf(backend_module, monkeypatch, tmp_path):
+    module = backend_module
+    path = Path(module.PDF_FOLDER) / "test_index" / "mixed.pdf"
+    write_pages(path, ["Originaltext", "", "Digitaler Anhang"])
+    original = path.read_bytes()
+    ix = create_test_index(module, version=3)
+    module.add_to_index("test_index", str(path), path.name)
+    with ix.searcher() as searcher:
+        doc_id = next(searcher.all_stored_fields())["id"]
+
+    recognized = tmp_path / "recognized.pdf"
+    write_text_pdf(recognized, "Nachtrag")
+    calls = []
+
+    def recognize(source, number, text_only=False):
+        assert text_only
+        calls.append(number)
+        return recognized.read_bytes()
+
+    monkeypatch.setattr(convert_folder, "recognize_page", recognize)
+    monkeypatch.setattr(convert_folder, "wait_for_resources", lambda check: None)
+    for task in ("first", "again"):
+        module.perform_maintenance_task("test_index", "ocr", task)
+        assert module.task_status[task]["status"] == "done"
+    with ix.searcher() as searcher:
+        result = searcher.document(id=doc_id)
+        assert [page.strip() for page in module.document_pages(result)] == [
+            "Originaltext", "Nachtrag", "Digitaler Anhang"]
+    module.perform_maintenance_task("test_index", "rebuild", "rebuild")
+    assert module.task_status["rebuild"]["status"] == "done"
+    with ix.searcher() as searcher:
+        assert "Nachtrag" in searcher.document(id=doc_id)["content"]
+    assert calls == [2]
+    assert path.read_bytes() == original
