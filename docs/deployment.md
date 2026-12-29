@@ -1,13 +1,13 @@
 # Deployment
 
-This page describes the automated deployment of the maintainer's installation and how to set it up for another server. The pipeline is optional: without the `production` environment secrets, the deploy job cannot reach any server and nothing is deployed.
+By default, pushes to `main` publish images only. To request deployment after each publication, configure the server and environments below, then set the GitHub Actions repository variable `DEPLOY_ON_MAIN` to `true`. Leave it unset to deploy manually. Both paths require approval.
 
 ## Flow
 
 | Event | Jobs |
 | --- | --- |
 | Pull request | `test`, `build` |
-| Push to `main` | `test`, `build`, `publish`, then `deploy` after approval |
+| Push to `main` | `test`, `build`, `publish`, then optionally `deploy` after approval |
 | Manual `Deploy` workflow | `deploy` for any existing image tag, after approval |
 | Tag `vX.Y.Z` on `main` | `release` adds the version tag to the tested `sha-` images |
 

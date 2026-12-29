@@ -1,7 +1,7 @@
 name: Pipeline
 
 # Pull request: test and build only.
-# Push to main:  test, build, publish the tested images, deploy to production.
+# Push to main:  test, build, publish the tested images, optionally request deployment.
 on:
   pull_request:
   push:
@@ -125,6 +125,7 @@ jobs:
   deploy:
     name: deploy
     needs: publish
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ON_MAIN == 'true'
     permissions:
       contents: read
       id-token: write
